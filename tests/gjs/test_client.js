@@ -401,6 +401,251 @@ async function testViewStateCoalescing() {
     check(await waitGone(pid, 2000), 'backend exits after view state teardown');
 }
 
+/**
+ * Zoom: the geometry of an enlarged slice, and the state the three views
+ * share (steps of √2 around a point of the grid, kept under the pointer,
+ * moved by a drag, following a cursor that leaves, undone).
+ */
+async function testZoom() {
+    const {zoomGeometry} = imports.niftiPreview.viewState;
+    const close = (a, b) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < 1e-9);
+    // A 100 × 50 image in a 200 × 200 area: 2 screen pixels each, 50 above and below.
+    const plan = {width: 100, height: 50};
+    const base = [0, 50, 2, 2];
+    check(close(zoomGeometry(base, plan, 200, 200, 1, 50, 25), base), 'not zoomed: the geometry of the whole image');
+    // Twice: its width overflows, around the point asked; its height fills the area.
+    check(close(zoomGeometry(base, plan, 200, 200, 2, 50, 25), [-100, 0, 4, 4]), 'zoomed around the middle');
+    check(close(zoomGeometry(base, plan, 200, 200, 2, 30, 25), [-20, 0, 4, 4]), 'zoomed around another point: that point in the middle');
+    // No empty space beside an image that can fill the area: the edges stop it.
+    check(close(zoomGeometry(base, plan, 200, 200, 2, 0, 0), [0, 0, 4, 4]) &&
+        close(zoomGeometry(base, plan, 200, 200, 2, 100, 50), [-200, 0, 4, 4]), 'the edges of the image stop at those of the view');
+    check(close(zoomGeometry(base, plan, 200, 200, 8, 10, 40), [100 - 160, 100 - 640, 16, 16]), 'eight times');
+
+    const c = new BackendClient();
+    let events = 0;
+    const state = new ViewState(c, {onZoom: () => events++, onError: e => check(false, `unexpected error ${e.message}`)});
+    await state.open(fx('sub-001_T1w.nii.gz'));
+    const axial = state.plan('axial');
+    check(state.zoomFactor === 1 && state.zoomCenter === null && events === 0, 'a file opens not zoomed');
+    // Keys: around the cursor, one step of √2 at a time.
+    state.zoomBy('axial', 1);
+    check(Math.abs(state.zoomFactor - Math.SQRT2) < 1e-12 && events === 1 &&
+        close(state.zoomCenter, state.cursor.map(x => x + 0.5)), `one step: √2 around the cursor (${state.zoomFactor})`);
+    const [col, row] = voxelToScreen(axial, state.cursor);
+    check(close(state.zoomPoint('axial'), [col + 0.5, row + 0.5]), `the middle of the cursor's pixel in each view (${state.zoomPoint('axial')})`);
+    state.zoomBy('axial', 1);
+    check(state.zoomFactor === 2 && events === 2, 'two steps: twice');
+    // No further than 8 voxels along the longest side (192 here: 2^4.5), nor under 1.
+    state.zoomBy('coronal', 100);
+    check(state.zoomSteps === 9, `the most zoom for this image (${state.zoomSteps} steps)`);
+    events = 0;
+    state.zoomBy('coronal', 1);
+    check(state.zoomSteps === 9 && events === 0, 'no further, and nothing told');
+    state.zoomBy('axial', -100);
+    check(state.zoomFactor === 1 && state.zoomCenter === null && events === 1, 'zoomed out: the whole image');
+    state.zoomBy('axial', -1);
+    check(events === 1, 'no further out');
+    // Ctrl + wheel: the image point under the pointer stays under it. The
+    // pointer is 30 image pixels right of the middle of the view and 10
+    // above it (the whole image is drawn at 4 screen pixels a voxel).
+    const area = [800, 900];
+    const whole = [(area[0] - axial.width * 4) / 2, (area[1] - axial.height * 4) / 2, 4, 4];
+    const pointer = [area[0] / 2 + 30 * 4, area[1] / 2 - 10 * 4];
+    const under = [(pointer[0] - whole[0]) / 4, (pointer[1] - whole[1]) / 4];
+    state.zoomBy('axial', 4, under[0], under[1], 30, -10);
+    let g = zoomGeometry(whole, axial, ...area, state.zoomFactor, ...state.zoomPoint('axial'));
+    check(state.zoomFactor === 4 && close([g[0] + under[0] * g[2], g[1] + under[1] * g[3]], pointer),
+        `the point under the pointer stays there (${g[0] + under[0] * g[2]}, ${g[1] + under[1] * g[3]} for ${pointer})`);
+    // The other views are zoomed around the same point of the grid.
+    const along = state.zoomCenter[axial.h_axis];
+    const coronal = state.plan('coronal');
+    check(coronal.h_axis === axial.h_axis && state.zoomPoint('coronal')[0] === state.zoomPoint('axial')[0] &&
+        Math.abs(along - (axial.h_flip ? axial.width - state.zoomPoint('axial')[0] : state.zoomPoint('axial')[0])) < 1e-9,
+        'one point of the grid for the three views');
+    // A drag shows another point in the middle, within the image.
+    events = 0;
+    state.panTo('axial', 40, 50);
+    check(close(state.zoomPoint('axial'), [40, 50]) && events === 1, 'a drag moves what the view shows');
+    state.panTo('axial', -30, 1e6);
+    check(close(state.zoomPoint('axial'), [0, axial.height]), 'no further than the edges of the image');
+    state.panTo('axial', NaN, 3);
+    check(close(state.zoomPoint('axial'), [0, axial.height]), 'a point that is not one changes nothing');
+    // The wheel moves the cursor out of what the other views show: they follow.
+    state.panTo('axial', axial.width / 2, axial.height / 2);
+    const axis = axial.slice_axis;
+    const n = state.grid.shape[axis];
+    state.zoomCenter[axis] = n / 2;
+    state.cursor[axis] = Math.floor(n / 2);
+    const visible = () => Math.abs(state.cursor[axis] + 0.5 - state.zoomCenter[axis]) <= n / state.zoomFactor / 2;
+    events = 0;
+    state.scroll('axial', 3);
+    check(visible() && events === 0 && state.zoomCenter[axis] === n / 2, 'a cursor still in sight moves nothing');
+    for (let i = 0; i < 12; i++)
+        state.scroll('axial', 3);
+    check(visible() && events > 0 && state.zoomCenter[axis] !== n / 2,
+        `the views follow a cursor that leaves them (cursor ${state.cursor[axis]}, middle ${state.zoomCenter[axis]})`);
+    // Another orientation: as much zoom, around the cursor on the new grid.
+    await state.setDisplay({mode: 'radiological'});
+    check(state.zoomFactor === 4 && close(state.zoomCenter, state.cursor.map(x => x + 0.5)), 'zoom kept in another orientation, around the cursor');
+    // The centre of the image, and the whole image again.
+    state.recenter();
+    check(close(state.zoomCenter, state.grid.shape.map(k => Math.floor(k / 2) + 0.5)), 'recentring recentres the zoomed views');
+    events = 0;
+    state.resetZoom();
+    state.resetZoom();
+    check(state.zoomFactor === 1 && state.zoomCenter === null && events === 1, 'the whole image again, told once');
+    state.panTo('axial', 3, 3);
+    check(state.zoomCenter === null && events === 1, 'nothing to move when not zoomed');
+    // Another file starts not zoomed.
+    state.zoomBy('axial', 2);
+    await state.open(fx('sub-001_dseg.nii.gz'));
+    check(state.zoomFactor === 1 && state.zoomCenter === null, 'another file opens not zoomed');
+    // A spectrum has nothing to zoom.
+    await state.open(fx('sub-001_svs.nii.gz'));
+    state.zoomBy('axial', 2);
+    check(state.zoomFactor === 1, 'no zoom for a spectrum');
+    state.destroy();
+    c.close();
+}
+
+/**
+ * Maximum intensity projections: the slices asked as projections (the
+ * whole image, then slabs), the value under the pointer that of the ray's
+ * maximum, a click that goes to it, and what refuses one.
+ */
+async function testProjection() {
+    const {projectionText, SLABS_MM} = imports.niftiPreview.viewState;
+    const c = new BackendClient();
+    const slices = [];
+    let events = 0;
+    const state = new ViewState(c, {
+        onSlice: (view, reply) => slices.push([view, reply]),
+        onProjection: () => events++,
+        onError: e => check(false, `unexpected error ${e.message}`),
+    });
+    await state.open(fx('sub-001_T1w.nii.gz'));
+    for (let i = 0; i < 100 && slices.length < 3; i++)
+        await sleep(10);
+    check(state.projection === null && projectionText(state) === '' && slices.every(([, r]) => r.projection === undefined), 'slices at first');
+    const settle = async () => {
+        await sleep(50);
+        for (let i = 0; i < 100 && Object.values(state._inFlight).some(x => x); i++)
+            await sleep(10);
+    };
+    // The whole image: each view a projection of all its slices.
+    slices.length = 0;
+    check(state.toggleProjection() && events === 1 && projectionText(state) === 'MIP', 'M: the maximum projection');
+    await settle();
+    const axial = state.plan('axial');
+    const last = view => slices.filter(([v]) => v === view).at(-1)?.[1];
+    check(['coronal', 'sagittal', 'axial'].every(v => last(v)?.projection === 'max' && last(v).slab === null),
+        `three projections (${JSON.stringify(slices.map(([v, r]) => [v, r.projection, r.slab]))})`);
+    check(JSON.stringify(last('axial').slices) === JSON.stringify([0, axial.n_slices - 1]), `of every slice (${last('axial').slices})`);
+    // Thinner slabs, as far as SLABS_MM goes, and back.
+    check(state.stepSlab(1) && projectionText(state) === 'MIP 80 mm', `thinner (${projectionText(state)})`);
+    for (let i = 0; i < 10; i++)
+        state.stepSlab(1);
+    check(state.projection.slab === SLABS_MM.at(-1) && projectionText(state) === 'MIP 5 mm', 'as thin as it goes');
+    await settle();
+    const s = last('axial').slices;
+    check(last('axial').slab === 5 && s[1] - s[0] === 4 && s[0] <= state.sliceIndex('axial') && state.sliceIndex('axial') <= s[1],
+        `a slab of 5 slices about the cursor (${s}, slice ${state.sliceIndex('axial')})`);
+    for (let i = 0; i < 10; i++)
+        state.stepSlab(-1);
+    check(state.projection.slab === null, 'back to the whole image');
+    // The value under the pointer: the largest of its ray, at its voxel.
+    state.hover('axial', axial.width / 2, axial.height / 2);
+    for (let i = 0; i < 100 && !state.reading; i++)
+        await sleep(10);
+    const r = state.reading;
+    const direct = await c.value(r.at);
+    const depth = axial.slice_axis;
+    check(r.projected && readoutText(state).startsWith('max ') && direct.value === r.value, `the ray's maximum (${readoutText(state)}, at ${r.at})`);
+    // (No voxel of that ray is larger.)
+    let larger = false;
+    for (let k = 0; k < axial.n_slices && !larger; k += 7) {
+        const p = r.ijk.slice();
+        p[depth] = k;
+        larger = (await c.value(p)).value > r.value;
+    }
+    check(!larger, 'nothing larger along the ray');
+    state.hover('axial', null);
+    // A click goes to the voxel of that ray where the maximum is.
+    state.pick('axial', axial.width / 2, axial.height / 2);
+    for (let i = 0; i < 100 && state.cursor[depth] !== r.at[depth]; i++)
+        await sleep(10);
+    check(JSON.stringify(state.cursor) === JSON.stringify(r.at), `a click goes to it (${state.cursor} vs ${r.at})`);
+    // Off: slices again.
+    slices.length = 0;
+    check(state.toggleProjection() && state.projection === null, 'M again: slices');
+    await settle();
+    check(slices.length >= 3 && slices.slice(-3).every(([, reply]) => reply.projection === undefined), 'slices asked again');
+    check(!state.stepSlab(1), 'no slab without a projection');
+    // A colour image in colour has none; in grey levels it has.
+    await state.open(fx('sub-001_rgb.nii.gz'));
+    check(state.effectiveColormap === 'rgb' && !state.toggleProjection() && state.projection === null, 'none of a colour image in colour');
+    await state.setDisplay({colormap: 'gray'});
+    check(state.toggleProjection() && state.projection !== null, 'one of its grey levels');
+    await state.setDisplay({colormap: 'rgb'});
+    check(state.projection === null, 'gone when it is shown in colour again');
+    // Nor of a spectrum; and another file opens on its slices.
+    await state.open(fx('sub-001_svs.nii.gz'));
+    check(!state.toggleProjection(), 'none of a spectrum');
+    check(!state.play(true) && !state.playing, 'a spectrum has no volumes to play');
+    state.destroy();
+    c.close();
+}
+
+/**
+ * The histogram below the panel: the backend's 64 classes of the values,
+ * gathered into columns on a logarithmic scale, the window as a band; none
+ * for labels, colours, a spectrum, or when the settings hide it.
+ */
+async function testHistogram() {
+    const {histogramOf} = imports.niftiPreview.viewState;
+    const {histogramBars, windowSpan} = imports.niftiPreview.histogramPlot;
+    const close = (a, b) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) < 1e-12);
+    // Columns: the sums of the classes they cover, logarithmic; empty ones 0.
+    check(close(histogramBars([0, 9, 99, 999], 4), [0, 1 / 3, 2 / 3, 1]), `logarithmic (${histogramBars([0, 9, 99, 999], 4)})`);
+    check(close(histogramBars([1, 0, 0, 999], 2), [Math.log1p(1) / Math.log(1000), 1]), 'classes gathered into columns');
+    check(close(histogramBars([5, 5], 10), [1, 1]) && close(histogramBars([0, 0], 2), [0, 0]), 'no more columns than classes; nothing counted');
+    // The window across the histogram, cut to it.
+    const h = {low: 0, high: 200};
+    check(close(windowSpan(h, {low: 50, high: 150}), [0.25, 0.75]) && close(windowSpan(h, {low: -100, high: 100}), [0, 0.5]), 'the window across it');
+    check(windowSpan(h, {low: 300, high: 400}) === null && windowSpan({low: 5, high: 5}, {low: 0, high: 9}) === null, 'a window beside it, or no width');
+    // The backend's, for grey levels.
+    const c = new BackendClient();
+    const state = new ViewState(c, {onError: e => check(false, `unexpected error ${e.message}`)});
+    await state.open(fx('sub-001_T1w.nii.gz'));
+    for (let i = 0; i < 200 && !state.stats; i++)
+        await sleep(10);
+    const hist = state.stats.histogram;
+    const total = hist.counts.reduce((a, b) => a + b, 0);
+    check(hist.counts.length === 64 && total > 0 && hist.low === Number(state.stats.min) && hist.high === Number(state.stats.max),
+        `64 classes from the smallest value to the largest (${hist.low}…${hist.high}, ${total} values)`);
+    const shown = histogramOf(state);
+    check(shown && shown.histogram === hist && shown.window.low === state.stats.window.low, 'shown with the automatic window');
+    state.setWindow(20, 60);
+    for (let i = 0; i < 200 && state.displayWindow?.low !== 20; i++)
+        await sleep(10);
+    check(histogramOf(state).window.low === 20 && histogramOf(state).window.high === 60, 'and a window set by hand');
+    check(histogramOf({...state, options: {showHistogram: false}}) === null, 'hidden from the settings');
+    await state.open(fx('sub-001_dseg.nii.gz'));
+    for (let i = 0; i < 200 && !state.stats; i++)
+        await sleep(10);
+    check(state.stats.histogram !== null && histogramOf(state) === null, 'none shown in label colours');
+    await state.setDisplay({colormap: 'gray'});
+    check(histogramOf(state)?.histogram === state.stats.histogram, 'shown in grey levels');
+    await state.open(fx('sub-001_rgb.nii.gz'));
+    for (let i = 0; i < 200 && !state.stats; i++)
+        await sleep(10);
+    check(histogramOf(state) === null, 'none for the colours of an RGB image');
+    await state.open(fx('sub-001_svs.nii.gz'));
+    check(histogramOf(state) === null, 'none for a spectrum');
+    state.destroy();
+    c.close();
+}
+
 async function testVolumes() {
     const c = new BackendClient();
     const delivered = [];
@@ -416,6 +661,15 @@ async function testVolumes() {
     check(!state.header.warnings.some(w => w.startsWith('4D image')), 'no "first volume only" warning any more');
     const {volumeText} = imports.niftiPreview.viewState;
     check(volumeText(state).startsWith(`Volume 0 / ${n - 1}`), `slider text (${volumeText(state)})`);
+    // The JSON sidecar beside the image (BIDS): a section of its own after
+    // the others, hidden when the settings say so ([panel] acquisition).
+    const withSidecar = metadataSections(state);
+    check(withSidecar.map(x => x.title).join(',') === 'Geometry,Data,File,Affine,Acquisition (JSON sidecar)', 'a section for the sidecar');
+    check(JSON.stringify(withSidecar[4].rows.map(r => [r[0], r[1]])) ===
+        '[["Scanner","Synthetic Phantom"],["Field","3 T"],["Task","rest"],["TR","2 s"],["TE","30 ms"],["Flip angle","80°"],["Phase encoding","j-"]]',
+        `the acquisition of the sidecar (${JSON.stringify(withSidecar[4].rows)})`);
+    check(metadataSections({...state, options: {showAcquisition: false}}).map(x => x.title).join(',') === 'Geometry,Data,File,Affine',
+        'the section hidden from the settings');
 
     // The slider moved over every volume in a burst: the last one wins.
     for (let k = 0; k < n; k++)
@@ -435,6 +689,41 @@ async function testVolumes() {
     for (let i = 0; i < 300 && state.volume !== n - 1; i++)
         await sleep(10);
     check(state.volume === n - 1, 'clamped to the last volume');
+
+    // Played: five volumes a second, from the last back to the first, each
+    // asked once the one before is shown; a volume chosen stops it.
+    state.setVolume(0);
+    for (let i = 0; i < 300 && state.volume !== 0; i++)
+        await sleep(10);
+    let playEvents = 0;
+    const seen = [];
+    const onVolume = state._cb.onVolume;
+    state._cb.onPlaying = () => playEvents++;
+    state._cb.onVolume = s => {
+        seen.push([s.volume, s.volumeTarget]);
+        onVolume?.(s);
+    };
+    const t0 = GLib.get_monotonic_time();
+    check(state.play(true) && state.playing && playEvents === 1, 'playing');
+    for (let i = 0; i < 400 && state.volume !== 3; i++)
+        await sleep(10);
+    const ms = (GLib.get_monotonic_time() - t0) / 1000;
+    check(state.volume === 3 && ms >= 550, `three volumes in ${ms.toFixed(0)} ms (200 ms each at least)`);
+    check(seen.every(([shown, wanted]) => wanted === shown || wanted === (shown + 1) % n),
+        `never more than one volume ahead of the one shown (${JSON.stringify(seen.slice(0, 12))})`);
+    for (let i = 0; i < 600 && state.volume !== n - 1; i++)
+        await sleep(10);
+    for (let i = 0; i < 300 && state.volume !== 0; i++)
+        await sleep(10);
+    check(state.volume === 0 && state.playing, 'after the last, the first again');
+    state.setVolume(2);
+    check(!state.playing && playEvents === 2, 'a volume chosen stops it');
+    for (let i = 0; i < 300 && state.volume !== 2; i++)
+        await sleep(10);
+    await sleep(500);
+    check(state.volume === 2, `and it stays there (${state.volume})`);
+    check(state.play(true) && state.play(false) && !state.playing && state.play(false), 'play, stop, stop again');
+    state._cb.onVolume = onVolume;
 
     // Time course of the cursor voxel, complete once the file is decompressed.
     for (let i = 0; i < 300 && !state.timecourse?.complete; i++)
@@ -810,6 +1099,17 @@ async function testLabelVolume() {
     const open = await c.open(fx('sub-001_dseg.nii.gz'));
     const load = await c.load();
     check(load.stats.labels.is_labels, 'segmentation detected');
+    // The names and colours of the table beside it (BIDS _dseg.tsv); the
+    // label the table leaves out has no name.
+    let list = await c.labels();
+    for (let n = 0; !list.complete && n < 200; n++) {
+        await sleep(20);
+        list = await c.labels();
+    }
+    check(load.stats.labels.scheme === 'sidecar' && list.scheme === 'sidecar', `labels of the table beside the image (${list.scheme})`);
+    check(JSON.stringify(list.labels.map(l => l.name)) ===
+        '["Right anterior","Left anterior","Right posterior","Left posterior","Superior (z > 0.4)",null]', `their names (${JSON.stringify(list.labels.map(l => l.name))})`);
+    check(JSON.stringify(list.labels[0].rgb) === '[230,25,75]', `their colours (${JSON.stringify(list.labels[0].rgb)})`);
     const v = await c.value(open.cursor);
     check(v.value > 0 && v.label_voxels > 0 && v.label_volume_mm3 > 0, 'label under the cursor has a volume');
     const bg = await c.value([0, 0, 0]);
@@ -849,6 +1149,8 @@ hover = false
 hover-coordinates = true
 [panel]
 affine = false
+histogram = false
+acquisition = false
 [4d]
 timecourse = false
 [thumbnails]
@@ -861,9 +1163,11 @@ max-image-mb = 512
 slice-cache-mb = 8
 `));
     const expected = {...Settings.DEFAULTS, orientation: 'radiological', labelColors: 'off', crosshair: 'never', hover: false,
-        hoverCoordinates: true, labelVolume: false, affine: false, timecourse: false, thumbnails: false,
+        hoverCoordinates: true, labelVolume: false, affine: false, histogram: false, acquisition: false, timecourse: false, thumbnails: false,
         thumbnailView: 'coronal', thumbnailOrientation: 'stored', thumbnailMaxFileMb: 40, maxImageMb: 512, sliceCacheMb: 8};
     check(same(all, expected), `every setting is read (${JSON.stringify(all)})`);
+    check(Settings.stateOptions(all).showAcquisition === false && Settings.stateOptions(Settings.DEFAULTS).showAcquisition === true,
+        'the acquisition section follows its setting');
     check(Settings.SCHEMA.every(e => e.title && e.subtitle && Object.hasOwn(Settings.DEFAULTS, e.field)),
         'every setting has a title and a subtitle for the Preferences window');
 
@@ -907,6 +1211,16 @@ start-volume = middle
     kf.load_from_data(odd, new TextEncoder().encode(odd).length, GLib.KeyFileFlags.NONE);
     const [, argv] = GLib.shell_parse_argv(kf.get_string('Thumbnailer Entry', 'Exec').replace(/%%/g, '%'));
     check(argv[0] === '/opt/a b/$x%"' && argv.at(-1) === '%o', `odd program path quoted (${argv[0]})`);
+    check(!argv.includes('--network'), 'thumbnails on network folders: off by default');
+    const argsOf = settings => {
+        const t = Thumb.entryText(settings, '/bin/x');
+        const k = new GLib.KeyFile();
+        k.load_from_data(t, new TextEncoder().encode(t).length, GLib.KeyFileFlags.NONE);
+        return GLib.shell_parse_argv(k.get_string('Thumbnailer Entry', 'Exec').replace(/%%/g, '%'))[1];
+    };
+    check(argsOf({...Settings.DEFAULTS, thumbnailNetwork: true}).includes('--network'), 'thumbnails on network folders when asked');
+    check(Settings.loadOptions({...Settings.DEFAULTS, labelLut: '/data/my.lut'}).label_lut === '/data/my.lut' &&
+        !('label_lut' in Settings.loadOptions(Settings.DEFAULTS)), 'a table of labels of one\'s own reaches the backend');
     check(Settings.load(writeTemp('[display]\ncrosshair=true\n')).crosshair === 'always', 'crosshair = true means always');
     const bad = Settings.load(writeTemp(`[display]
 orientation = upside-down
@@ -1058,13 +1372,16 @@ async function testTerminalParity() {
             'sub 001 with spaces.nii'].map(name => ({name, path: fx(name)}));
         cases.push({name: 'NaN image', path: nan}, {name: 'NaN voxel', path: nan, at: [1, 2, 3]},
             {name: 'another label', path: fx('sub-001_dseg.nii.gz'), at: 'label'},
+            {name: 'labels in grey levels', path: fx('sub-001_dseg.nii.gz'), colormap: 'gray'},
             {name: 'DICOM series', path: dicom}, {name: 'DICOM series, patient shown', path: dicom, patient: true});
         for (const t of cases) {
             const c = new BackendClient();
             const state = new ViewState(c, {onError: e => check(false, `${t.name}: unexpected error ${e.message}`)},
                 {showPatient: Boolean(t.patient)});
             try {
-                await state.open(t.path);
+                await state.open(t.path, 'neurological', t.colormap ?? 'auto');
+                if (t.colormap === 'gray')
+                    check(JSON.stringify(metadataSections(state)).includes('"Window"'), `${t.name}: the window in the panel`);
                 let at = t.at;
                 if (at === 'label') {
                     // A voxel of another label than the one the view starts on.
@@ -1085,7 +1402,8 @@ async function testTerminalParity() {
                 const reply = await c.value(state.cursor);
                 state.reading = {ijk: state.cursor, voxel: reply.voxel, value: reply.value, rgb: reply.rgb ?? null,
                     labelVolume: reply.label_volume_mm3 ?? null, labelName: reply.label_name ?? null, world: reply.world};
-                const args = [...(at ? ['--at', at.join(',')] : []), ...(t.patient ? ['--patient'] : []), t.path];
+                const args = [...(at ? ['--at', at.join(',')] : []), ...(t.patient ? ['--patient'] : []),
+                    ...(t.colormap ? ['--colormap', t.colormap] : []), t.path];
                 const r = run(args);
                 check(r.status === 0 && r.json, `${t.name}: nitty ${args.join(' ')} exits with 0 (${r.status}: ${r.err})`);
                 if (!r.json)
@@ -1113,6 +1431,9 @@ async function testTerminalParity() {
                 const myLabels = JSON.stringify(labelRows(state).map(l => [l.name, l.volume]));
                 const rustLabels = JSON.stringify((theirs.labels ?? []).map(([n, v]) => [GLib.markup_escape_text(n, -1), v]));
                 check(myLabels === rustLabels, `${t.name}: same labels\n  js:   ${myLabels}\n  rust: ${rustLabels}`);
+                // The histogram below the sections (that of grey levels).
+                const myHistogram = JSON.stringify(imports.niftiPreview.viewState.histogramOf(state)?.histogram ?? null);
+                check(JSON.stringify(theirs.histogram) === myHistogram, `${t.name}: same histogram`);
                 // The line beside the volume slider, where there is one.
                 const h = state.header;
                 const myVolume = !h.mrs && h.n_volumes > 1 ? volumeText(state) : null;
@@ -1135,7 +1456,7 @@ async function testTerminalParity() {
 async function main() {
     for (const t of [testPipelinedSession, testInvalidFiles, testMissingBinary, testBackendCrash, testHostileBackend,
         testCallbackErrors,
-        testViewStateCoalescing, testVolumes, testObliqueAndColour, testSpectroscopy, testLabelVolume, testSettings, testSettingsApplied, testDicomSeries, testAbout, testNetwork, testRepeatedOpenClose, testTerminalParity]) {
+        testViewStateCoalescing, testZoom, testProjection, testHistogram, testVolumes, testObliqueAndColour, testSpectroscopy, testLabelVolume, testSettings, testSettingsApplied, testDicomSeries, testAbout, testNetwork, testRepeatedOpenClose, testTerminalParity]) {
         print(`- ${t.name}`);
         try {
             await t();

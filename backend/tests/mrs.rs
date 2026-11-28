@@ -141,9 +141,8 @@ fn metadata_counts_saturate_on_dimension_product_overflow() {
 
 /// The highest local maxima of `values` within [lo, hi], as axis values.
 fn peaks(s: &Spectrum, values: &[f32], lo: f64, hi: f64, count: usize) -> Vec<f64> {
-    let mut idx: Vec<usize> = (1..values.len() - 1)
-        .filter(|&i| (lo..=hi).contains(&axis(s, i)) && values[i] > values[i - 1] && values[i] >= values[i + 1])
-        .collect();
+    let mut idx: Vec<usize> =
+        (1..values.len() - 1).filter(|&i| (lo..=hi).contains(&axis(s, i)) && values[i] > values[i - 1] && values[i] >= values[i + 1]).collect();
     idx.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
     let mut out: Vec<f64> = idx.into_iter().take(count).map(|i| axis(s, i)).collect();
     out.sort_by(f64::total_cmp);

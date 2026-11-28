@@ -203,8 +203,11 @@ fn mrtrix_layouts_match_nifti() {
         let half = data.len() / 2;
         std::fs::write(dir.join("first.dat"), &data[..half]).unwrap();
         std::fs::write(dir.join("second.dat"), [b"skip".as_slice(), &data[half..]].concat()).unwrap();
-        let head: String = String::from_utf8_lossy(&std::fs::read(dir.join("plain.mif")).unwrap()).lines()
-            .take_while(|l| !l.starts_with("file:")).map(|l| l.to_string() + "\n").collect();
+        let head: String = String::from_utf8_lossy(&std::fs::read(dir.join("plain.mif")).unwrap())
+            .lines()
+            .take_while(|l| !l.starts_with("file:"))
+            .map(|l| l.to_string() + "\n")
+            .collect();
         std::fs::write(dir.join("split.mih"), format!("{head}file: first.dat\nfile: second.dat 4\n")).unwrap();
         same_as_nifti(&reference, &dir.join("split.mih"));
         // Comments (patient details) are never shown.
@@ -244,7 +247,9 @@ fn nrrd_variants_match_nifti() {
         let header = format!(
             "NRRD0005\ntype: float\ndimension: 4\nspace: left-posterior-superior\nsizes: 3 7 5 4\nspace directions: none {} {} {}\n\
 kinds: list domain domain domain\nendian: little\nencoding: gzip\nspace origin: (-10,20,5)\n\n",
-            lps(0), lps(1), lps(2)
+            lps(0),
+            lps(1),
+            lps(2)
         );
         let mut f = header.into_bytes();
         f.extend(gz(&bytes(&first)));
@@ -261,7 +266,8 @@ kinds: list domain domain domain\nendian: little\nencoding: gzip\nspace origin: 
         }
         std::fs::write(dir.join("pattern.nhdr"), nrrd_header("7 5 4 3", &dirs, "gzip", "data file: vol%02d.raw.gz 0 2 1 3\n")).unwrap();
         same_as_nifti(&reference, &dir.join("pattern.nhdr"));
-        std::fs::write(dir.join("list.nhdr"), nrrd_header("7 5 4 3", &dirs, "gzip", "data file: LIST 3\nvol00.raw.gz\nvol01.raw.gz\nvol02.raw.gz\n")).unwrap();
+        std::fs::write(dir.join("list.nhdr"), nrrd_header("7 5 4 3", &dirs, "gzip", "data file: LIST 3\nvol00.raw.gz\nvol01.raw.gz\nvol02.raw.gz\n"))
+            .unwrap();
         same_as_nifti(&reference, &dir.join("list.nhdr"));
         let mut tail = b"junk at the start".to_vec();
         tail.extend(bytes(&canonical));
@@ -276,11 +282,22 @@ kinds: list domain domain domain\nendian: little\nencoding: gzip\nspace origin: 
         let header = format!(
             "NRRD0005\ntype: float\ndimension: 4\nspace: left-posterior-superior\nsizes: 3 7 5 4\nspace directions: none {} {} {}\n\
 kinds: list domain domain domain\nencoding: ascii\nspace origin: (-10,20,5)\n\n{}\n",
-            lps(0), lps(1), lps(2), text(&first, 7)
+            lps(0),
+            lps(1),
+            lps(2),
+            text(&first, 7)
         );
         std::fs::write(dir.join("ascii.nrrd"), header).unwrap();
         same_as_nifti(&reference, &dir.join("ascii.nrrd"));
-        let hex: String = canonical.iter().flat_map(|x| x.to_be_bytes()).map(|b| format!("{b:02x}")).collect::<Vec<_>>().chunks(32).map(|c| c.concat()).collect::<Vec<_>>().join("\n");
+        let hex: String = canonical
+            .iter()
+            .flat_map(|x| x.to_be_bytes())
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .chunks(32)
+            .map(|c| c.concat())
+            .collect::<Vec<_>>()
+            .join("\n");
         let f = nrrd_header("7 5 4 3", &dirs, "hex", "").replace("endian: little", "endian: big") + "\n" + &hex;
         std::fs::write(dir.join("hex.nrrd"), f).unwrap();
         same_as_nifti(&reference, &dir.join("hex.nrrd"));
@@ -491,12 +508,8 @@ fn hostile_headers_fail_cleanly() {
 
 /// `data` compressed by the bzip2 tool, if installed.
 fn bzip2_tool(data: &[u8]) -> Option<Vec<u8>> {
-    let mut child = std::process::Command::new("bzip2")
-        .arg("-c")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
+    let mut child =
+        std::process::Command::new("bzip2").arg("-c").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let input = data.to_vec();
     let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input));
@@ -518,12 +531,8 @@ fn bzip2_matches_the_reference_tool() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as u8
     };
-    let mut inputs: Vec<Vec<u8>> = vec![
-        b"a".to_vec(),
-        vec![7u8; 5000],
-        (0..=255u8).cycle().take(70_000).collect(),
-        (0..300_000).map(|_| rand()).collect(),
-    ];
+    let mut inputs: Vec<Vec<u8>> =
+        vec![b"a".to_vec(), vec![7u8; 5000], (0..=255u8).cycle().take(70_000).collect(), (0..300_000).map(|_| rand()).collect()];
     // Runs of every length, words, and noise: 1.2 MB, several blocks.
     let mut mixed = Vec::new();
     for i in 0..40_000usize {
@@ -546,7 +555,8 @@ fn bzip2_matches_the_reference_tool() {
             let packed = child.wait_with_output().unwrap().stdout;
             writer.join().unwrap().unwrap();
             let mut out = Vec::new();
-            gnome_nifti_preview::formats::bzip2::decompress(packed.as_slice(), data.len() + 10, &mut out).unwrap_or_else(|e| panic!("input {i} at {level}: {e}"));
+            gnome_nifti_preview::formats::bzip2::decompress(packed.as_slice(), data.len() + 10, &mut out)
+                .unwrap_or_else(|e| panic!("input {i} at {level}: {e}"));
             assert!(out == *data, "input {i} at {level}: {} bytes of {}", out.len(), data.len());
             // Damaged copies: an error or other bytes, never a panic.
             if i == 2 {

@@ -43,7 +43,11 @@ pub fn size_text(n: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
-    if v < 10.0 { format!("{v:.1} {}", units[unit]) } else { format!("{v:.0} {}", units[unit]) }
+    if v < 10.0 {
+        format!("{v:.1} {}", units[unit])
+    } else {
+        format!("{v:.0} {}", units[unit])
+    }
 }
 
 impl fmt::Display for PreviewError {

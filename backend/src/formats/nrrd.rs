@@ -111,7 +111,9 @@ impl Decode for Text {
                         }
                     } else if c.is_ascii_whitespace() || c == b',' {
                         if !token.is_empty() {
-                            self.value(&token, &mut out).ok_or_else(|| PreviewError::new("corrupt_data", format!("NRRD ascii data: {:?} is not a number", clean_text(&token))))?;
+                            self.value(&token, &mut out).ok_or_else(|| {
+                                PreviewError::new("corrupt_data", format!("NRRD ascii data: {:?} is not a number", clean_text(&token)))
+                            })?;
                             token.clear();
                             done += 1;
                         }
@@ -128,7 +130,8 @@ impl Decode for Text {
             }
             // A number that ends a file.
             if !token.is_empty() && done < self.count {
-                self.value(&token, &mut out).ok_or_else(|| PreviewError::new("corrupt_data", format!("NRRD ascii data: {:?} is not a number", clean_text(&token))))?;
+                self.value(&token, &mut out)
+                    .ok_or_else(|| PreviewError::new("corrupt_data", format!("NRRD ascii data: {:?} is not a number", clean_text(&token))))?;
                 token.clear();
                 done += 1;
             }
@@ -333,8 +336,12 @@ pub fn parse(bytes: &[u8], data_start: u64, path: &Path) -> Result<ImageHeader> 
     if !(1..=MAX_DIMENSION).contains(&dimension) {
         return Err(invalid(format_args!("dimension {dimension}")));
     }
-    let sizes: Vec<usize> = get("sizes").ok_or_else(|| invalid("no sizes"))?.split_whitespace()
-        .map(|s| s.parse::<usize>().ok().filter(|&n| n > 0)).collect::<Option<_>>().ok_or_else(|| invalid("sizes"))?;
+    let sizes: Vec<usize> = get("sizes")
+        .ok_or_else(|| invalid("no sizes"))?
+        .split_whitespace()
+        .map(|s| s.parse::<usize>().ok().filter(|&n| n > 0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("sizes"))?;
     if sizes.len() != dimension {
         return Err(invalid(format_args!("{} sizes for dimension {dimension}", sizes.len())));
     }
@@ -510,13 +517,17 @@ pub fn parse(bytes: &[u8], data_start: u64, path: &Path) -> Result<ImageHeader> 
     if !kinds.is_empty() {
         fields.push(("Kinds".to_string(), clean_text(&kinds.join(" "))));
     }
-    fields.push(("Encoding".to_string(), match (gzip, text) {
-        (true, _) => "gzip",
-        (_, Some(false)) => "ascii",
-        (_, Some(true)) => "hex",
-        _ if bzip2 => "bzip2",
-        _ => "raw",
-    }.to_string()));
+    fields.push((
+        "Encoding".to_string(),
+        match (gzip, text) {
+            (true, _) => "gzip",
+            (_, Some(false)) => "ascii",
+            (_, Some(true)) => "hex",
+            _ if bzip2 => "bzip2",
+            _ => "raw",
+        }
+        .to_string(),
+    ));
     if !layout.files.is_empty() {
         let n = layout.files.len();
         let first = layout.files[0].path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
@@ -525,10 +536,13 @@ pub fn parse(bytes: &[u8], data_start: u64, path: &Path) -> Result<ImageHeader> 
     let gradients = pairs.iter().filter(|(k, _)| k.starts_with("DWMRI_gradient_")).count();
     if gradients > 0 {
         let b = pairs.iter().find(|(k, _)| k == "DWMRI_b-value").map(|(_, v)| clean_text(v));
-        fields.push(("Diffusion".to_string(), match b {
-            Some(b) => format!("{gradients} gradients, b = {b} s/mm²"),
-            None => format!("{gradients} gradients"),
-        }));
+        fields.push((
+            "Diffusion".to_string(),
+            match b {
+                Some(b) => format!("{gradients} gradients, b = {b} s/mm²"),
+                None => format!("{gradients} gradients"),
+            },
+        ));
     }
     if let Some((_, m)) = pairs.iter().find(|(k, _)| k == "modality") {
         fields.push(("Modality".to_string(), clean_text(m)));
@@ -634,8 +648,10 @@ mod tests {
 
     #[test]
     fn lps_becomes_ras() {
-        let t = header("type: short\ndimension: 3\nspace: left-posterior-superior\nsizes: 30 20 10\n\
-space directions: (1,0,0) (0,2,0) (0,0,3)\nendian: little\nencoding: raw\nspace origin: (5,6,7)\n");
+        let t = header(
+            "type: short\ndimension: 3\nspace: left-posterior-superior\nsizes: 30 20 10\n\
+space directions: (1,0,0) (0,2,0) (0,0,3)\nendian: little\nencoding: raw\nspace origin: (5,6,7)\n",
+        );
         let h = parse(t.as_bytes(), 300, Path::new("/x/h.nrrd")).unwrap();
         assert_eq!(h.shape, vec![30, 20, 10]);
         assert_eq!(h.affine[0], [-1.0, 0.0, 0.0, -5.0]);
@@ -648,9 +664,11 @@ space directions: (1,0,0) (0,2,0) (0,0,3)\nendian: little\nencoding: raw\nspace 
 
     #[test]
     fn list_axis_first_is_interleaved_and_gzip_follows_the_header() {
-        let t = header("type: unsigned short\ndimension: 4\nspace: right-anterior-superior\nsizes: 43 12 10 8\n\
+        let t = header(
+            "type: unsigned short\ndimension: 4\nspace: right-anterior-superior\nsizes: 43 12 10 8\n\
 space directions: none (-1.5,0,0) (0,-1.5,0) (0,0,1.5)\nkinds: list domain domain domain\nendian: little\nencoding: gzip\n\
-DWMRI_b-value:=1000\nDWMRI_gradient_0000:=0 0 0\nDWMRI_gradient_0001:=1 0 0\n");
+DWMRI_b-value:=1000\nDWMRI_gradient_0000:=0 0 0\nDWMRI_gradient_0001:=1 0 0\n",
+        );
         let h = parse(t.as_bytes(), 512, Path::new("/x/h.nrrd")).unwrap();
         assert_eq!(h.shape, vec![12, 10, 8, 43]);
         assert_eq!(h.n_volumes(), 43);

@@ -69,16 +69,15 @@ impl Syntax {
             "1.2.840.10008.1.2.8.1" => (true, false, false, Codec::DeflatedFrames),
             "1.2.840.10008.1.2.5" => (true, false, false, Codec::Rle),
             "1.2.840.10008.1.2.4.80" | "1.2.840.10008.1.2.4.81" => (true, false, false, Codec::JpegLs),
-            "1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91" | "1.2.840.10008.1.2.4.92" | "1.2.840.10008.1.2.4.93"
-            | "1.2.840.10008.1.2.4.201" | "1.2.840.10008.1.2.4.202" | "1.2.840.10008.1.2.4.203" => {
-                (true, false, false, Codec::J2k)
-            }
-            "1.2.840.10008.1.2.4.94" | "1.2.840.10008.1.2.4.95" => {
-                (true, false, false, Codec::Unsupported("JPIP (pixel data held on a server)"))
-            }
-            "1.2.840.10008.1.2.4.110" | "1.2.840.10008.1.2.4.111" | "1.2.840.10008.1.2.4.112" => {
-                (true, false, false, Codec::Unsupported("JPEG XL"))
-            }
+            "1.2.840.10008.1.2.4.90"
+            | "1.2.840.10008.1.2.4.91"
+            | "1.2.840.10008.1.2.4.92"
+            | "1.2.840.10008.1.2.4.93"
+            | "1.2.840.10008.1.2.4.201"
+            | "1.2.840.10008.1.2.4.202"
+            | "1.2.840.10008.1.2.4.203" => (true, false, false, Codec::J2k),
+            "1.2.840.10008.1.2.4.94" | "1.2.840.10008.1.2.4.95" => (true, false, false, Codec::Unsupported("JPIP (pixel data held on a server)")),
+            "1.2.840.10008.1.2.4.110" | "1.2.840.10008.1.2.4.111" | "1.2.840.10008.1.2.4.112" => (true, false, false, Codec::Unsupported("JPEG XL")),
             u if u.starts_with("1.2.840.10008.1.2.4.10") => (true, false, false, Codec::Unsupported("video (MPEG or HEVC)")),
             // Baseline, extended, lossless and the retired JPEG processes:
             // the decoder reads the process from the frame header.
@@ -121,8 +120,12 @@ impl Syntax {
     pub fn lossy(&self) -> bool {
         matches!(
             self.uid.as_str(),
-            "1.2.840.10008.1.2.4.50" | "1.2.840.10008.1.2.4.51" | "1.2.840.10008.1.2.4.81" | "1.2.840.10008.1.2.4.91"
-                | "1.2.840.10008.1.2.4.93" | "1.2.840.10008.1.2.4.203"
+            "1.2.840.10008.1.2.4.50"
+                | "1.2.840.10008.1.2.4.51"
+                | "1.2.840.10008.1.2.4.81"
+                | "1.2.840.10008.1.2.4.91"
+                | "1.2.840.10008.1.2.4.93"
+                | "1.2.840.10008.1.2.4.203"
         )
     }
 }
@@ -297,11 +300,19 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn u16(&self, b: [u8; 2]) -> u16 {
-        if self.big_endian { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+        if self.big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
     }
 
     fn u32(&self, b: [u8; 4]) -> u32 {
-        if self.big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        if self.big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
     }
 
     fn tag(&mut self) -> Result<Tag> {
@@ -526,8 +537,14 @@ impl Parser<'_> {
 fn large_value(t: Tag) -> bool {
     matches!(
         t,
-        tags::RED_DATA | tags::GREEN_DATA | tags::BLUE_DATA | tags::SEGMENTED_RED_DATA | tags::LUT_DATA
-            | tags::SIEMENS_CSA_IMAGE | tags::EXTENDED_OFFSET_TABLE | tags::EXTENDED_OFFSET_LENGTHS
+        tags::RED_DATA
+            | tags::GREEN_DATA
+            | tags::BLUE_DATA
+            | tags::SEGMENTED_RED_DATA
+            | tags::LUT_DATA
+            | tags::SIEMENS_CSA_IMAGE
+            | tags::EXTENDED_OFFSET_TABLE
+            | tags::EXTENDED_OFFSET_LENGTHS
             | tags::GRID_FRAME_OFFSETS
     ) || t == tags::tag(0x0028, 0x1222)
         || t == tags::tag(0x0028, 0x1223)
@@ -678,9 +695,10 @@ fn inflate(file: &File, start: u64, len: u64) -> Result<Vec<u8>> {
     let reader = crate::source::At { file, pos: start };
     let mut dec = flate2::read::DeflateDecoder::new(std::io::BufReader::new(reader.take(len.saturating_sub(start))));
     let mut out = Vec::new();
-    (&mut dec).take(MAX_INFLATED + 1).read_to_end(&mut out).map_err(|e| {
-        PreviewError::new("corrupt_data", format!("Deflated DICOM data set could not be read ({e})"))
-    })?;
+    (&mut dec)
+        .take(MAX_INFLATED + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| PreviewError::new("corrupt_data", format!("Deflated DICOM data set could not be read ({e})")))?;
     if out.len() as u64 > MAX_INFLATED {
         bail!("too_large", "Deflated DICOM data set larger than {} MB", MAX_INFLATED >> 20);
     }

@@ -202,10 +202,7 @@ fn deny_sockets() -> bool {
     prog.push(op(RET_K, 0, 0, EPERM));
     let fprog = SockFprog { len: prog.len() as u16, filter: prog.as_ptr() };
     // SAFETY: fprog points to `prog`, which outlives the call; the kernel copies it.
-    unsafe {
-        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER as c_ulong, &fprog as *const SockFprog as c_ulong, 0 as c_ulong, 0 as c_ulong)
-            == 0 as c_int
-    }
+    unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER as c_ulong, &fprog as *const SockFprog as c_ulong, 0 as c_ulong, 0 as c_ulong) == 0 as c_int }
 }
 
 #[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]

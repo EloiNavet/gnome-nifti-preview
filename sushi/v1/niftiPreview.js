@@ -57,7 +57,7 @@ function loadShared() {
         imports.searchPath.push(SHARED_DIR);
     try {
         return [imports.niftiPreview.backendClient, imports.niftiPreview.viewState, imports.niftiPreview.settings,
-            imports.niftiPreview.spectrumPlot, imports.niftiPreview.timecoursePlot];
+            imports.niftiPreview.spectrumPlot, imports.niftiPreview.timecoursePlot, imports.niftiPreview.histogramPlot];
     } catch (e) {
         throw new Error(`GNOME NIfTI Preview is not fully installed (${e.message}); run install.sh again.`);
     }
@@ -102,6 +102,15 @@ class SliceCanvas extends Gtk.Widget {
                 'window-start': {},
                 'window-drag': {param_types: [GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
                 'window-reset': {},
+                // Ctrl + wheel: steps of zoom, the image point under the
+                // pointer and how far it is from the middle of the view (in
+                // pixels of the image not zoomed).
+                'zoom': {param_types: [GObject.TYPE_INT, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
+                // Middle button, or Ctrl and the first: drag (in image pixels) moves what a zoomed view shows.
+                'pan-start': {},
+                'pan': {param_types: [GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
+                // Double click: the whole image again.
+                'zoom-reset': {},
             },
         }, this);
     }
@@ -115,11 +124,25 @@ class SliceCanvas extends Gtk.Widget {
         this._accum = 0;
         this._readout = '';
         this._pointer = null;
+        this._at = null; //     the pointer, on the image or not
+        this._zoom = null; //   [factor, col, row]: enlarged, around that image point
+        this._zoomAccum = 0;
+        this._panning = false;
         this.interpolation = 'auto';
         this.crossColour = [0.38, 0.68, 1.0];
+        // A zoomed image is larger than the view.
+        this.set_overflow(Gtk.Overflow.HIDDEN);
 
         const scroll = new Gtk.EventControllerScroll({flags: Gtk.EventControllerScrollFlags.BOTH_AXES});
         scroll.connect('scroll', (c, dx, dy) => {
+            if (c.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK) {
+                this._zoomAccum -= dy;
+                const steps = Math.trunc(this._zoomAccum);
+                this._zoomAccum -= steps;
+                if (steps)
+                    this._emitZoom(steps);
+                return true;
+            }
             const shift = (c.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK) !== 0;
             // Some systems turn Shift + wheel into horizontal scrolling.
             this._accum -= dy || (shift ? dx : 0);
@@ -132,12 +155,33 @@ class SliceCanvas extends Gtk.Widget {
         this.add_controller(scroll);
 
         const drag = new Gtk.GestureDrag({button: Gdk.BUTTON_PRIMARY});
-        drag.connect('drag-begin', (g, x, y) => this._pick(x, y));
+        drag.connect('drag-begin', (g, x, y) => {
+            // With Ctrl: what the zoomed view shows moves, not the cursor.
+            this._panning = (g.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK) !== 0;
+            if (this._panning)
+                this.emit('pan-start');
+            else
+                this._pick(x, y);
+        });
         drag.connect('drag-update', (g, dx, dy) => {
+            if (this._panning) {
+                this._pan(dx, dy);
+                return;
+            }
             const [, x, y] = g.get_start_point();
             this._pick(x + dx, y + dy);
         });
         this.add_controller(drag);
+        const panDrag = new Gtk.GestureDrag({button: Gdk.BUTTON_MIDDLE});
+        panDrag.connect('drag-begin', () => this.emit('pan-start'));
+        panDrag.connect('drag-update', (g, dx, dy) => this._pan(dx, dy));
+        this.add_controller(panDrag);
+        const zoomReset = new Gtk.GestureClick({button: Gdk.BUTTON_PRIMARY});
+        zoomReset.connect('pressed', (g, n) => {
+            if (n === 2)
+                this.emit('zoom-reset');
+        });
+        this.add_controller(zoomReset);
 
         const windowDrag = new Gtk.GestureDrag({button: Gdk.BUTTON_SECONDARY});
         windowDrag.connect('drag-begin', () => this.emit('window-start'));
@@ -152,6 +196,7 @@ class SliceCanvas extends Gtk.Widget {
 
         const motion = new Gtk.EventControllerMotion();
         motion.connect('motion', (c, x, y) => {
+            this._at = [x, y];
             const px = this._imagePixel(x, y);
             this._pointer = px ? [x, y] : null;
             this.emit('hover', px ? px[0] : -1, px ? px[1] : -1);
@@ -160,9 +205,38 @@ class SliceCanvas extends Gtk.Widget {
         });
         motion.connect('leave', () => {
             this._pointer = null;
+            this._at = null;
             this.emit('hover', -1, -1);
         });
         this.add_controller(motion);
+    }
+
+    /** Enlarged `factor` times around image point (col, row); 1: the whole image. */
+    setZoom(factor, col, row) {
+        this._zoom = factor > 1 ? [factor, col, row] : null;
+        this.queue_draw();
+    }
+
+    /** The image point (fractions of pixels) in the middle of the view. */
+    shownCenter() {
+        const g = this._plan ? this._geometry() : null;
+        return g ? [(this.get_width() / 2 - g[0]) / g[2], (this.get_height() / 2 - g[1]) / g[3]] : null;
+    }
+
+    _emitZoom(steps) {
+        const w = this.get_width(), h = this.get_height();
+        const g = this._plan ? this._geometry() : null;
+        const base = g ? sliceGeometry(this._plan, w, h) : null;
+        if (!base)
+            return;
+        const [x, y] = this._at ?? [w / 2, h / 2];
+        this.emit('zoom', steps, (x - g[0]) / g[2], (y - g[1]) / g[3], (x - w / 2) / base[2], (y - h / 2) / base[3]);
+    }
+
+    _pan(dx, dy) {
+        const g = this._plan ? this._geometry() : null;
+        if (g)
+            this.emit('pan', dx / g[2], dy / g[3]);
     }
 
     /** Text drawn next to the pointer ('' hides it). */
@@ -205,7 +279,9 @@ class SliceCanvas extends Gtk.Widget {
     }
 
     _geometry() {
-        return sliceGeometry(this._plan, this.get_width(), this.get_height());
+        const w = this.get_width(), h = this.get_height();
+        const base = sliceGeometry(this._plan, w, h);
+        return base && this._zoom ? imports.niftiPreview.viewState.zoomGeometry(base, this._plan, w, h, ...this._zoom) : base;
     }
 
     _imagePixel(x, y) {
@@ -317,8 +393,28 @@ class SliceView extends Gtk.Overlay {
     }
 
     setIndex(index) {
-        if (this._plan)
-            this._title.set_label(`${this._plan.title}  ${index} / ${this._plan.n_slices - 1}`);
+        this._index = index;
+        if (!this._plan)
+            return;
+        const zoom = this._zoomFactor > 1 ? `  ×${Number(this._zoomFactor.toPrecision(2))}` : '';
+        // (A projection of the whole image is of no slice.)
+        const where = this._projection === 'MIP' ? 'MIP' : `${index} / ${this._plan.n_slices - 1}${this._projection ? ` · ${this._projection}` : ''}`;
+        this._title.set_label(`${this._plan.title}  ${where}${zoom}`);
+    }
+
+    /** What the view shows: '' its slices, or a projection ("MIP", "MIP 20 mm"). */
+    setProjection(text) {
+        this._projection = text;
+        if (this._index !== undefined)
+            this.setIndex(this._index);
+    }
+
+    /** Enlarged `factor` times around image point (col, row), which the title says. */
+    setZoom(factor, col, row) {
+        this._zoomFactor = factor;
+        this.canvas.setZoom(factor, col, row);
+        if (this._index !== undefined)
+            this.setIndex(this._index);
     }
 
     /** Display settings: orientation letters, smoothing, cursor colour (#rrggbb). */
@@ -410,6 +506,18 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
             this._track(v.canvas, v.canvas.connect('scroll-slice', (w, steps) => this._state?.scroll(view, steps)));
             this._track(v.canvas, v.canvas.connect('scroll-volume', (w, steps) => this._state?.stepVolume(steps)));
             this._track(v.canvas, v.canvas.connect('pick', (w, col, row) => this._pick(view, col, row)));
+            // Zoom (Ctrl + wheel, around the pointer) and what a zoomed view
+            // shows (middle button or Ctrl + drag); a double click undoes both.
+            this._track(v.canvas, v.canvas.connect('zoom', (w, steps, col, row, offCol, offRow) =>
+                this._state?.zoomBy(view, steps, col, row, offCol, offRow)));
+            this._track(v.canvas, v.canvas.connect('pan-start', () => {
+                this._panFrom = v.canvas.shownCenter();
+            }));
+            this._track(v.canvas, v.canvas.connect('pan', (w, dcol, drow) => {
+                if (this._panFrom)
+                    this._state?.panTo(view, this._panFrom[0] - dcol, this._panFrom[1] - drow);
+            }));
+            this._track(v.canvas, v.canvas.connect('zoom-reset', () => this._state?.resetZoom()));
             this._track(v.canvas, v.canvas.connect('hover', (w, col, row) => {
                 if (this._settings?.hover)
                     this._state?.hover(view, col < 0 ? null : col, row);
@@ -445,7 +553,7 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
         this._side = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 0, hexpand: true, vexpand: true});
         this._side.append(scroller);
         grid.attach(this._side, 1, 1, 1, 1);
-        this._volumeScale = this._volumeLabel = this._timecourse = this._timecourseArea = null;
+        this._volumeScale = this._volumeLabel = this._timecourse = this._timecourseArea = this._playButton = null;
         this._seriesRow = this._seriesDrop = null;
         this._loadButton = null;
         this._singleView = null;
@@ -474,11 +582,12 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
         const path = this._file.get_path();
         if (!path)
             throw new Error(`This ${this._file.get_uri_scheme()}:// location has no local path: install gvfs-fuse (GNOME's bridge that gives remote files a path, often the gvfs-fuse package), or mount the server with sshfs or NFS.`);
-        const [Client, State, Settings, Plot, Timecourse] = loadShared();
+        const [Client, State, Settings, Plot, Timecourse, Histogram] = loadShared();
         this._settings = Settings.load();
         this._State = State;
         this._Plot = Plot;
         this._Timecourse = Timecourse;
+        this._Histogram = Histogram;
         try {
             this._client = new Client.BackendClient({env: Settings.backendEnv(this._settings)});
         } catch (e) {
@@ -521,6 +630,9 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
             },
             onSlice: (view, reply) => this._onSlice(view, reply),
             onCursor: s => this._onCursor(s),
+            onZoom: s => this._onZoom(s),
+            onProjection: s => this._onProjection(s),
+            onPlaying: s => this._onPlaying(s),
             onReading: s => this._onReading(s),
             onSpectrum: s => this._onSpectrum(s),
             onVolume: s => this._onVolume(s),
@@ -892,6 +1004,11 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
                 this._state?.setVolume(scale.get_value());
         }));
         this._volumeLabel = label('', ['np-volume-text'], {xalign: 1, width_chars: 18});
+        // Play the volumes one after the other (P).
+        this._playButton = new Gtk.Button({icon_name: 'media-playback-start-symbolic', tooltip_text: 'Play the volumes (P)',
+            css_classes: ['flat', 'circular'], focusable: false});
+        this._track(this._playButton, this._playButton.connect('clicked', () => this._togglePlay()));
+        row.append(this._playButton);
         row.append(this._volumeScale);
         row.append(this._volumeLabel);
         box.append(row);
@@ -975,8 +1092,11 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
                 state.requestSeries();
             }
         }
-        for (const [view, w] of Object.entries(this._views))
+        for (const [view, w] of Object.entries(this._views)) {
             w.setPlan(state.plan(view), state.sliceIndex(view));
+            w.setZoom(state.zoomFactor, ...state.zoomPoint(view));
+            w.setProjection(this._State.projectionText(state));
+        }
         this._onCursor(state);
         if (state.stats || this._error)
             this._fillMetadata(state);
@@ -1022,6 +1142,44 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
             w.canvas.setCrosshair(this._crossVisible ? state.crosshair(view) : null);
         }
         this._describeViews(state);
+    }
+
+    /** Play the volumes of a 4D image, or stop. */
+    _togglePlay() {
+        const s = this._state;
+        if (s?.browsable())
+            s.play(!s.playing);
+    }
+
+    _onPlaying(state) {
+        const icon = state.playing ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
+        if (this._playButton) {
+            this._playButton.set_icon_name(icon);
+            this._playButton.set_tooltip_text(state.playing ? 'Stop (P)' : 'Play the volumes (P)');
+        }
+        this._debug(`playing ${state.playing ? 'on' : 'off'}`);
+    }
+
+    /** The views show a maximum projection, or their slices again. */
+    _onProjection(state) {
+        const text = this._State.projectionText(state);
+        for (const w of Object.values(this._views ?? {}))
+            w.setProjection(text);
+        this._updateButtons();
+        this._debug(`projection ${text || 'off'}`);
+    }
+
+    _toggleProjection() {
+        this._state?.toggleProjection();
+    }
+
+    /** The three views are zoomed together, each around its part of one point. */
+    _onZoom(state) {
+        if (!state.plans)
+            return;
+        for (const [view, w] of Object.entries(this._views ?? {}))
+            w.setZoom(state.zoomFactor, ...state.zoomPoint(view));
+        this._debug(`zoom ×${state.zoomFactor.toFixed(2)}`);
     }
 
     _onReading(state) {
@@ -1079,9 +1237,33 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
             max_width_chars: 40, selectable: true, tooltip_text: h.path}));
         for (const w of (this._error ? [this._error] : []).concat(h.warnings, state.stats?.notes ?? []))
             this._metaBox.append(label(w, ['np-warning'], {xalign: 0, wrap: true}));
-        // Four sections, two by two: Geometry | Data, File | Affine.
+        // Sections two by two: Geometry | Data, File | Affine, then the
+        // acquisition a BIDS dataset tells (a patient, when shown, before the affine).
         const sections = State.metadataSections(state, {pending}).filter(sec => sec.text === undefined || this._settings.affine);
         this._metaBox.append(this._sectionsGrid(sections));
+        // The histogram of the grey levels, the window as a band.
+        const hist = State.histogramOf(state);
+        if (hist) {
+            if (!this._histogramShown) {
+                this._histogramShown = true;
+                this._debug('histogram shown');
+            }
+            this._metaBox.append(label('HISTOGRAM', ['np-section'], {xalign: 0}));
+            const plot = new this._Histogram.HistogramPlot(hist.histogram, hist.window);
+            const area = new Gtk.DrawingArea({hexpand: true, height_request: 64, css_classes: ['np-view'],
+                accessible_role: Gtk.AccessibleRole.IMG});
+            area.update_property([Gtk.AccessibleProperty.LABEL], ['Histogram']);
+            area.set_draw_func((a, cr, w, h) => {
+                try {
+                    plot.draw(cr, w, h, t => a.create_pango_layout(t));
+                } catch (e) {
+                    logError(e, 'nifti-preview: histogram');
+                } finally {
+                    cr.$dispose();
+                }
+            });
+            this._metaBox.append(area);
+        }
         // Segmentations: every label with its colour, name and volume.
         const rows = State.labelRows(state);
         if (rows.length && (this._settings.panelRows ?? ['label-list']).includes('label-list')) {
@@ -1114,6 +1296,7 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
         make('mode', 'Neurological', 'Display convention (O)', () => this._cycleMode());
         make('colormap', 'Labels', 'Colours / grayscale (L)', () => this._toggleColormap());
         make('range', 'Full width', 'Shift range shown (Z)', () => this._toggleRange());
+        make('projection', 'Slices', 'Slices / maximum intensity projection (Shift+M; < > a thinner, thicker slab)', () => this._toggleProjection());
         const center = new Gtk.Button({icon_name: 'find-location-symbolic', tooltip_text: 'Recenter (C)',
             css_classes: ['flat', 'circular']});
         this._buttons.center = center;
@@ -1150,6 +1333,8 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
         }
         this._buttons.range?.set_visible(!!this._plot?.hasRange());
         this._buttons.range?.set_label(this._plot?.rangeLabel() ?? '');
+        this._buttons.projection?.set_visible(!!s?.plans && !mrs && s?.effectiveColormap !== 'rgb');
+        this._buttons.projection?.set_label(this._State?.projectionText(s) || 'Slices');
         // A single-voxel spectrum has no views to orient or recenter.
         this._buttons.mode?.set_visible(!mrs?.single_voxel);
         this._buttons.center?.set_visible(!mrs?.single_voxel);
@@ -1190,6 +1375,18 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
                 [Gdk.KEY_Page_Up, Gdk.KEY_Page_Down, Gdk.KEY_Home, Gdk.KEY_End].includes(keyval))
                 return false;
             const browsable = !!this._state?.browsable();
+            // Shift+M: the maximum projection; < > its slab (m is left alone).
+            if (keyval === Gdk.KEY_M) {
+                this._toggleProjection();
+                return true;
+            }
+            if (keyval === Gdk.KEY_less || keyval === Gdk.KEY_greater)
+                return !!this._state?.stepSlab(keyval === Gdk.KEY_less ? 1 : -1);
+            // P: play the volumes of a 4D image (Space closes the preview).
+            if ((keyval === Gdk.KEY_p || keyval === Gdk.KEY_P) && browsable) {
+                this._togglePlay();
+                return true;
+            }
             switch (Gdk.keyval_to_lower(keyval)) {
             case Gdk.KEY_Page_Up:
                 this._state?.scroll(this._hovered, 1);
@@ -1213,6 +1410,18 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
                 return true;
             case Gdk.KEY_v:
                 return this._cycleView();
+            // Zoom in and out; the whole image again.
+            case Gdk.KEY_plus:
+            case Gdk.KEY_KP_Add:
+                this._state?.zoomBy(this._hovered, 1);
+                return true;
+            case Gdk.KEY_minus:
+            case Gdk.KEY_KP_Subtract:
+                this._state?.zoomBy(this._hovered, -1);
+                return true;
+            case Gdk.KEY_equal:
+                this._state?.resetZoom();
+                return true;
             // 4D: previous / next volume, first / last.
             case Gdk.KEY_comma:
             case Gdk.KEY_period:
@@ -1269,7 +1478,7 @@ export const Klass = class NiftiPreviewRenderer extends Adw.Bin {
         this._plotArea?.set_draw_func(null);
         this._timecourseArea?.set_draw_func(null);
         this._plot = this._plotArea = this._grid = null;
-        this._timecourse = this._timecourseArea = this._volumeScale = this._volumeLabel = null;
+        this._timecourse = this._timecourseArea = this._volumeScale = this._volumeLabel = this._playButton = null;
         this._metaBox = null;
         this._scroller = null;
         this._side = this._seriesRow = this._seriesDrop = null;

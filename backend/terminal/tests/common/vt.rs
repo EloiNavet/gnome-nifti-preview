@@ -107,8 +107,8 @@ impl Term {
 
     /// (x, y) of the first occurrence of `s`.
     pub fn find(&self, s: &str) -> Option<(usize, usize)> {
-        for y in 0..self.cells.len() {
-            let row: Vec<char> = self.cells[y].iter().map(|c| c.ch).collect();
+        for (y, cells) in self.cells.iter().enumerate() {
+            let row: Vec<char> = cells.iter().map(|c| c.ch).collect();
             let pat: Vec<char> = s.chars().collect();
             if let Some(x) = row.windows(pat.len()).position(|w| w == &pat[..]) {
                 return Some((x, y));
@@ -125,6 +125,15 @@ impl Term {
             ('▄', 1) => c.fg,
             _ => c.bg,
         }
+    }
+
+    /// The colour of octant pixel (px, py): cell (px / 2, py / 4), in its
+    /// foreground where the character has that block. None when the cell
+    /// holds another character.
+    pub fn octant_pixel(&self, px: usize, py: usize) -> Option<Colour> {
+        let c = self.cells[py / 4][px / 2];
+        let pattern = nitty::blocks::OCTANTS.iter().position(|&o| o == c.ch)?;
+        Some(if (pattern >> (py % 4 * 2 + px % 2)) & 1 == 1 { c.fg } else { c.bg })
     }
 
     fn newline(&mut self) {
@@ -343,7 +352,11 @@ impl Term {
             }
             return;
         }
-        let n: Vec<u32> = if params.is_empty() { Vec::new() } else { params.split(';').map(|x| x.parse().unwrap_or_else(|_| panic!("CSI {params}{fin}"))).collect() };
+        let n: Vec<u32> = if params.is_empty() {
+            Vec::new()
+        } else {
+            params.split(';').map(|x| x.parse().unwrap_or_else(|_| panic!("CSI {params}{fin}"))).collect()
+        };
         let a = |k: usize, d: u32| n.get(k).copied().filter(|&v| v != 0).unwrap_or(d) as usize;
         match fin {
             'm' => self.sgr(&n),

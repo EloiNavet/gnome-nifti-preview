@@ -1,0 +1,3 @@
+# The code is written dense: long lines, and whatever fits on one line stays on it.
+max_width = 150
+use_small_heuristics = "Max"

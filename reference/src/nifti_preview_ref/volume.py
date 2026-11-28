@@ -12,6 +12,7 @@ Voxel data is loaded on demand by ``ensure_data()``:
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 from dataclasses import dataclass, field
@@ -92,6 +93,15 @@ def clean_text(s: str) -> str:
     return "".join(out).strip()
 
 
+# How far apart the qform and the sform of a file may be when both are for
+# the same space, before it is said: the angle between an axis in one and in
+# the other (degrees), and the distance between their origins (mm, or that
+# many of the image's smallest voxels when that is less).
+XFORM_DEGREES = 2.0
+XFORM_MM = 2.0
+XFORM_VOXELS = 2.0
+
+
 def _label(header, field_name: str) -> str:
     try:
         return str(header.get_value_label(field_name))
@@ -125,6 +135,25 @@ class VolumeStats:
     minimum: int | float | None
     maximum: int | float | None
     notes: list[str] = field(default_factory=list)
+    histogram: dict | None = None
+
+
+HISTOGRAM_BINS = 64
+
+
+def _histogram(values) -> dict | None:
+    """64 classes of the finite values (float32, as the backend samples them)
+    between the smallest and the largest; None for fewer than two values."""
+    v = np.asarray(values, dtype=np.float32)
+    v = v[np.isfinite(v)].astype(np.float64)
+    if v.size == 0:
+        return None
+    low, high = float(v.min()), float(v.max())
+    if not high > low:
+        return None
+    idx = np.clip(np.floor((v - low) / (high - low) * HISTOGRAM_BINS), 0, HISTOGRAM_BINS - 1).astype(np.int64)
+    counts = np.bincount(idx, minlength=HISTOGRAM_BINS)
+    return {"low": low, "high": high, "counts": [int(c) for c in counts]}
 
 
 class NiftiVolume:
@@ -209,6 +238,67 @@ class NiftiVolume:
 
     # ------------------------------------------------------------------ header
 
+    def _xform_conflict(self) -> str | None:
+        """What to tell of a file whose qform and sform do not agree.
+
+        The sform is the one shown (nibabel's rule); other software reads the
+        qform first, and the same file then looks different there. Said when
+        the two give the voxel axes different anatomical directions, whatever
+        spaces they are for; and, when both are for the same space (the same
+        code), when their axes or their origins are too far apart.
+        """
+        if self.qform_code == 0 or self.sform_code == 0 or not self.orientation_known:
+            return None
+        shown = "The sform is shown; software that reads the qform first"
+        # A quaternion longer than 1 (nibabel refuses it), or numbers that are not finite.
+        try:
+            with np.errstate(all="ignore"):
+                qform = np.asarray(self.header.get_qform(), dtype=float)
+        except Exception:
+            qform = None
+        if qform is None or not np.all(np.isfinite(qform[:3])):
+            return f"The qform of this file is not valid. {shown} may refuse the file or misplace the image."
+        sform = np.asarray(self.header.get_sform(), dtype=float)
+        q, s = orientation.axis_codes(qform), orientation.axis_codes(sform)
+        mirrored = float(np.linalg.det(qform[:3, :3])) * float(np.linalg.det(sform[:3, :3])) < 0
+        if q != s or mirrored:
+            pairs = (("LR", "left and right"), ("AP", "front and back"), ("IS", "top and bottom"))
+            swapped, only_swaps = [], q != s
+            for a, b in zip(q, s):
+                if a == b:
+                    continue
+                name = next((n for pair, n in pairs if a in pair and b in pair), None)
+                if name is None:
+                    only_swaps = False
+                elif name not in swapped:
+                    swapped.append(name)
+            there = f"swaps {', '.join(swapped)}" if only_swaps else "shows another orientation"
+            how = "one is the mirror image of the other" if q == s else f"qform {q}, sform {s}"
+            return f"The qform and the sform of this file disagree on its orientation ({how}). {shown} {there}."
+        if self.qform_code != self.sform_code:
+            return None
+        unit = self.mm_per_unit()
+        sizes = np.linalg.norm(sform[:3, :3] * unit, axis=0)
+        sizes = sizes[np.isfinite(sizes) & (sizes > 0)]
+        voxel = float(sizes.min()) if sizes.size else math.inf
+        degrees = 0.0
+        for c in range(3):
+            u, v = qform[:3, c], sform[:3, c]
+            with np.errstate(all="ignore"):
+                cos = float(np.float64(u @ v) / (np.linalg.norm(u) * np.linalg.norm(v)))
+            if math.isfinite(cos):
+                degrees = max(degrees, math.degrees(math.acos(min(1.0, max(-1.0, cos)))))
+        mm = float(np.linalg.norm(qform[:3, 3] - sform[:3, 3])) * unit
+        apart = []
+        if degrees > XFORM_DEGREES:
+            apart.append(f"their axes by {degrees:.1f}°")
+        if mm > min(XFORM_MM, XFORM_VOXELS * voxel):
+            apart.append(f"their origins by {mm:.1f} mm" if mm >= 1.0 else f"their origins by {mm:.3f} mm")
+        if not apart:
+            return None
+        return (f"The qform and the sform of this file are for the same space ({_label(self.header, 'sform_code')}) "
+                f"but differ: {', '.join(apart)}. {shown} places the image differently.")
+
     def header_info(self) -> dict:
         h = self.header
         zooms = [float(z) for z in h.get_zooms()]
@@ -241,6 +331,10 @@ class NiftiVolume:
                 warnings.append(
                     f"Oblique acquisition ({obliq:.1f}°): views follow the nearest anatomical axes, data are not resampled."
                 )
+        if not single_voxel:
+            conflict = self._xform_conflict()
+            if conflict is not None:
+                warnings.append(conflict)
         if self.mrs is not None and self.mrs.first_index_only():
             listed = ", ".join(f"{t} ({n})" for t, n in self.mrs.first_index_only())
             warnings.append(f"The spectrum uses index 0 of {listed}: these dimensions hold different signals and are not averaged.")
@@ -432,7 +526,10 @@ class NiftiVolume:
             notes.append(f"Constant volume (value {constant}).")
         if non_finite:
             notes.append(f"{'' if exact else '≈'}{non_finite} NaN/Inf voxels (shown black).")
-        self._stats = VolumeStats(window, label_info, non_finite, exact, minimum, maximum, notes)
+        # The values, for grey levels (a label map may be shown in them too);
+        # not the colours of an RGB image.
+        histogram = None if self.is_rgb else _histogram(scaled_sample)
+        self._stats = VolumeStats(window, label_info, non_finite, exact, minimum, maximum, notes, histogram)
         return self._stats
 
     def voxel_volume_mm3(self) -> float:

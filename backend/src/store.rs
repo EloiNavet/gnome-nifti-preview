@@ -87,11 +87,7 @@ struct Full {
 impl VolumeStore {
     pub fn new(file: &File, file_size: u64, compressed: bool, header: &ImageHeader, stream: Stream, max_bytes: u64) -> Result<VolumeStore> {
         let file = file.try_clone().map_err(source::io_error)?;
-        let geometry = Geometry {
-            offset: stream.offset,
-            vol: header.volume_bytes().unwrap_or(u64::MAX),
-            n_volumes: header.n_volumes(),
-        };
+        let geometry = Geometry { offset: stream.offset, vol: header.volume_bytes().unwrap_or(u64::MAX), n_volumes: header.n_volumes() };
         let plan = (!header.layout.is_direct()).then(|| FullPlan {
             layout: header.layout.clone(),
             shape: header.shape.clone(),
@@ -115,9 +111,10 @@ impl VolumeStore {
         let (plan, full) = (self.plan.as_ref().unwrap(), self.full.as_ref().unwrap());
         // Canonical data held once: the volume is a view of them, no copy.
         if plan.layout.is_canonical() && !plan.layout.bits {
-            let start = (k as u64).checked_mul(self.geometry.vol).and_then(|s| s.checked_add(full.offset as u64)).ok_or_else(|| {
-                PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated.")
-            })?;
+            let start = (k as u64)
+                .checked_mul(self.geometry.vol)
+                .and_then(|s| s.checked_add(full.offset as u64))
+                .ok_or_else(|| PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated."))?;
             match &full.data {
                 Storage::Shared(v) => return Ok(Fetch::Ready(Storage::Shared(v.clone()), usize::try_from(start)?)),
                 Storage::SharedMap(m) => return Ok(Fetch::Ready(Storage::SharedMap(m.clone()), usize::try_from(start)?)),
@@ -128,9 +125,9 @@ impl VolumeStore {
         let stride = |a: usize| full.strides.get(a).copied().unwrap_or(0);
         let mut base = full.base;
         let mut rest = k;
-        for a in 3..plan.shape.len() {
-            base += (rest % plan.shape[a]) as i64 * stride(a);
-            rest /= plan.shape[a];
+        for (a, &n) in plan.shape.iter().enumerate().skip(3) {
+            base += (rest % n) as i64 * stride(a);
+            rest /= n;
         }
         let n = plan.itemsize;
         let bytes = &full.data.bytes()[full.offset..];
@@ -180,9 +177,12 @@ impl VolumeStore {
         let (data, offset) = if !plan.layout.files.is_empty() {
             (Storage::Shared(Arc::new(read_detached(&plan.layout, stored_usize)?)), 0)
         } else if self.stream.gzip_at.is_none() {
-            let end = self.stream.offset.checked_add(stored).filter(|&e| e <= self.file_size).ok_or_else(|| {
-                PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated.")
-            })?;
+            let end = self
+                .stream
+                .offset
+                .checked_add(stored)
+                .filter(|&e| e <= self.file_size)
+                .ok_or_else(|| PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated."))?;
             if end <= READ_BELOW || self.stream.network {
                 crate::progress::expect(stored, false);
                 let mut out = zeroed(stored_usize)?;
@@ -303,9 +303,9 @@ impl VolumeStore {
             for k in 0..g.n_volumes {
                 let mut e = at;
                 let mut rest = k;
-                for a in 3..plan.shape.len() {
-                    e += (rest % plan.shape[a]) as i64 * stride(a);
-                    rest /= plan.shape[a];
+                for (a, &n) in plan.shape.iter().enumerate().skip(3) {
+                    e += (rest % n) as i64 * stride(a);
+                    rest /= n;
                 }
                 let o = e as usize * itemsize;
                 let mut item = [0u8; 16];
@@ -383,19 +383,10 @@ struct Worker {
     geometry: Geometry,
 }
 
-
 impl Worker {
     fn start(file: File, stream: Stream, geometry: Geometry, budget: u64) -> Worker {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                target: 0,
-                volumes: HashMap::new(),
-                order: VecDeque::new(),
-                bytes: 0,
-                position: 0,
-                error: None,
-                stop: false,
-            }),
+            state: Mutex::new(State { target: 0, volumes: HashMap::new(), order: VecDeque::new(), bytes: 0, position: 0, error: None, stop: false }),
             wake: Condvar::new(),
         });
         let thread_shared = shared.clone();
@@ -537,12 +528,7 @@ fn run(shared: &Shared, file: File, stream: Stream, g: Geometry, budget: u64) ->
         let mut buf = zeroed(vol)?;
         let got = read_full(&mut dec, &mut buf).map_err(source::corrupt)?;
         if got < vol {
-            bail!(
-                "corrupt_data",
-                "Volume {} of {} could not be read; the file is truncated or corrupted.",
-                position + 1,
-                g.n_volumes
-            );
+            bail!("corrupt_data", "Volume {} of {} could not be read; the file is truncated or corrupted.", position + 1, g.n_volumes);
         }
         let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         // Decoded again after a restart from volume 0: still counted once.
@@ -562,7 +548,6 @@ fn run(shared: &Shared, file: File, stream: Stream, g: Geometry, budget: u64) ->
         shared.wake.notify_all();
     }
 }
-
 
 /// The data of a detached header, file after file, until `stored` bytes.
 fn read_detached(layout: &DataLayout, stored: usize) -> Result<Vec<u8>> {
@@ -633,9 +618,9 @@ fn read_detached(layout: &DataLayout, stored: usize) -> Result<Vec<u8>> {
                 if !single {
                     bail!("unsupported_format", "byte skip -1 with several data files is not supported");
                 }
-                size.checked_sub(want as u64).filter(|&p| p >= pos).ok_or_else(|| {
-                    PreviewError::new("corrupt_data", format!("Data file {} is truncated", f.path.display()))
-                })?
+                size.checked_sub(want as u64)
+                    .filter(|&p| p >= pos)
+                    .ok_or_else(|| PreviewError::new("corrupt_data", format!("Data file {} is truncated", f.path.display())))?
             } else {
                 pos + f.byte_skip as u64
             };

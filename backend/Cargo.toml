@@ -1,6 +1,6 @@
 [package]
 name = "gnome-nifti-preview"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-2.0-or-later"
@@ -23,6 +23,11 @@ path = "src/main.rs"
 members = [".", "terminal"]
 default-members = ["."]
 exclude = ["fuzz"]
+
+# cargo fuzz builds with `--cfg fuzzing`: the frame decoders take smaller
+# frames there (src/formats/dicom).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

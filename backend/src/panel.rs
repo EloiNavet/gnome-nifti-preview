@@ -141,11 +141,7 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
         return js_number(x);
     }
     let sign = if x < 0.0 { "-" } else { "" };
-    let n = if x == 0.0 {
-        Some(0)
-    } else {
-        round_half_up(x.abs(), Some(-(digits as i32)), 0).map(|(n, _)| n)
-    };
+    let n = if x == 0.0 { Some(0) } else { round_half_up(x.abs(), Some(-(digits as i32)), 0).map(|(n, _)| n) };
     // Beyond the digits a u128 holds (never asked here): Rust's rounding.
     let Some(n) = n else { return format!("{x:.digits$}") };
     let s = format!("{n:0>width$}", width = digits + 1);
@@ -288,9 +284,7 @@ pub fn affine_text(affine: &Value) -> String {
         }
         _ => "–".to_string(),
     };
-    let cells: Vec<Vec<String>> = (0..3)
-        .map(|r| (0..4).map(|c| cell(&affine[r][c])).collect())
-        .collect();
+    let cells: Vec<Vec<String>> = (0..3).map(|r| (0..4).map(|c| cell(&affine[r][c])).collect()).collect();
     let widths: Vec<usize> = (0..4).map(|c| cells.iter().map(|row| row[c].chars().count()).max().unwrap_or(0)).collect();
     cells
         .iter()
@@ -299,8 +293,12 @@ pub fn affine_text(affine: &Value) -> String {
         .join("\n")
 }
 
+/// The title of the section the sidecars of a BIDS dataset fill.
+pub const ACQUISITION: &str = "Acquisition (JSON sidecar)";
+
 /// The panel of an image (`metadataSections`): Geometry, Data, File, the
-/// patient when asked, Affine; spectroscopy files have their own.
+/// patient when asked, Affine, the acquisition a BIDS dataset tells;
+/// spectroscopy files have their own.
 pub fn sections(h: &Value, stats: Option<&Stats>, d: &Display) -> Vec<Section> {
     if !h["mrs"].is_null() {
         return spectroscopy_sections(h, d);
@@ -340,24 +338,28 @@ pub fn sections(h: &Value, stats: Option<&Stats>, d: &Display) -> Vec<Section> {
         data.push(("Scaling".into(), format!("× {} + {}", format_value(&h["slope"], 4), format_value(&h["inter"], 4))));
     }
     match stats {
-        Some(s) if s.labels.is_labels => {
-            data.push(("Labels".into(), if s.labels.binary { "binary mask".into() } else { s.labels.n_labels.to_string() }));
-        }
         Some(s) => {
-            let v = |x: &Option<Value>| format_value(x.as_ref().unwrap_or(&Value::Null), 4);
-            data.push(("Range".into(), format!("{} – {}", v(&s.min), v(&s.max))));
-            // The colours of an RGB image are shown as they are, without a window.
-            if d.effective_colormap != "rgb" {
-                let (low, high, source) = d.window.unwrap_or((s.window.low, s.window.high, ""));
-                let how = match source {
-                    "manual" => " (set by hand)",
-                    "first" => " (first volume)",
-                    "file" => " (from the file)",
-                    _ => "",
-                };
-                // (A value JSON cannot carry reaches the viewer as null: "–".)
-                let f = |x: f64| if x.is_finite() { format_number(x, 4) } else { "–".to_string() };
-                data.push(("Window".into(), format!("{} – {}{how}", f(low), f(high))));
+            if s.labels.is_labels {
+                data.push(("Labels".into(), if s.labels.binary { "binary mask".into() } else { s.labels.n_labels.to_string() }));
+            }
+            // Grey levels have a range and a window: an image of intensities,
+            // or labels shown in grey levels (not in their colours).
+            if !s.labels.is_labels || d.effective_colormap == "gray" {
+                let v = |x: &Option<Value>| format_value(x.as_ref().unwrap_or(&Value::Null), 4);
+                data.push(("Range".into(), format!("{} – {}", v(&s.min), v(&s.max))));
+                // The colours of an RGB image are shown as they are, without a window.
+                if d.effective_colormap != "rgb" {
+                    let (low, high, source) = d.window.unwrap_or((s.window.low, s.window.high, ""));
+                    let how = match source {
+                        "manual" => " (set by hand)",
+                        "first" => " (first volume)",
+                        "file" => " (from the file)",
+                        _ => "",
+                    };
+                    // (A value JSON cannot carry reaches the viewer as null: "–".)
+                    let f = |x: f64| if x.is_finite() { format_number(x, 4) } else { "–".to_string() };
+                    data.push(("Window".into(), format!("{} – {}{how}", f(low), f(high))));
+                }
             }
         }
         None if d.pending => {
@@ -389,6 +391,12 @@ pub fn sections(h: &Value, stats: Option<&Stats>, d: &Display) -> Vec<Section> {
         out.push(Section::rows("Patient", p.iter().map(|kv| (js_string(&kv[0]), js_string(&kv[1]))).collect()));
     }
     out.push(Section { title: "Affine".into(), rows: Vec::new(), text: Some(affine_text(&h["affine"])), prose: false });
+    // What the sidecars of a BIDS dataset tell of the acquisition (the
+    // backend makes the rows), last: the four sections every image has
+    // keep their places.
+    if let Some(rows) = h["bids"]["rows"].as_array().filter(|r| !r.is_empty()) {
+        out.push(Section::rows(ACQUISITION, rows.iter().map(|kv| (js_string(&kv[0]), js_string(&kv[1]))).collect()));
+    }
     out
 }
 
@@ -417,10 +425,13 @@ fn spectroscopy_sections(h: &Value, d: &Display) -> Vec<Section> {
     let mut spectro = vec![("Nucleus".to_string(), if frequency.is_empty() { nucleus.to_string() } else { format!("{nucleus}, {frequency}") })];
     let points = js_string(&m["points"]);
     let bandwidth = num(&m["bandwidth_hz"]).filter(|&b| b != 0.0);
-    spectro.push(("Points".into(), match bandwidth {
-        Some(b) => format!("{points} over {}", format_hertz(b)),
-        None => points,
-    }));
+    spectro.push((
+        "Points".into(),
+        match bandwidth {
+            Some(b) => format!("{points} over {}", format_hertz(b)),
+            None => points,
+        },
+    ));
     let dims = m["dims"].as_array().cloned().unwrap_or_default();
     if !dims.is_empty() {
         let t = dims.iter().map(|x| format!("{} {}", js_string(&x["size"]), dim_name(x["tag"].as_str().unwrap_or("")))).collect::<Vec<_>>();
@@ -450,7 +461,10 @@ fn spectroscopy_sections(h: &Value, d: &Display) -> Vec<Section> {
         }
     }
     let source = str_of(h, "affine_source");
-    geometry.push(("Transform".into(), if source == "none" { "none".into() } else { format!("{source} ({})", h.get(source).map(js_string).unwrap_or("undefined".into())) }));
+    geometry.push((
+        "Transform".into(),
+        if source == "none" { "none".into() } else { format!("{source} ({})", h.get(source).map(js_string).unwrap_or("undefined".into())) },
+    ));
 
     let gzip = if h["compressed"] == Value::Bool(true) { ", gzip" } else { "" };
     let mut file = vec![("Format".to_string(), format!("{}{gzip}", str_of(h, "format")))];
@@ -593,17 +607,34 @@ mod tests {
     fn numbers_as_javascript_writes_them() {
         // String(x)
         for (x, s) in [
-            (0.0, "0"), (-0.0, "0"), (1.0, "1"), (123.456, "123.456"), (0.1 + 0.2, "0.30000000000000004"),
-            (1e21, "1e+21"), (1.5e21, "1.5e+21"), (123456789012345680000.0, "123456789012345680000"),
-            (1e-6, "0.000001"), (1e-7, "1e-7"), (-2.5e-8, "-2.5e-8"), (f64::NAN, "NaN"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (123.456, "123.456"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (1e21, "1e+21"),
+            (1.5e21, "1.5e+21"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (1e-6, "0.000001"),
+            (1e-7, "1e-7"),
+            (-2.5e-8, "-2.5e-8"),
+            (f64::NAN, "NaN"),
         ] {
             assert_eq!(js_number(x), s, "{x:e}");
         }
         // formatNumber: four significant digits, integers whole.
         for (x, s) in [
-            (412.537, "412.5"), (0.9375, "0.9375"), (1.0625, "1.063"), (2.5, "2.5"), (1234567.8, "1235000"),
-            (0.000123456, "0.0001235"), (1e-9 * 1.23456, "1.235e-9"), (-7.25381, "-7.254"), (1e300, "1e+300"),
-            (99999.5, "100000"), (0.46875, "0.4688"),
+            (412.537, "412.5"),
+            (0.9375, "0.9375"),
+            (1.0625, "1.063"),
+            (2.5, "2.5"),
+            (1234567.8, "1235000"),
+            (0.000123456, "0.0001235"),
+            (1e-9 * 1.23456, "1.235e-9"),
+            (-7.25381, "-7.254"),
+            (1e300, "1e+300"),
+            (99999.5, "100000"),
+            (0.46875, "0.4688"),
         ] {
             assert_eq!(format_number(x, 4), s, "{x:e}");
         }
@@ -619,7 +650,16 @@ mod tests {
         assert_eq!(format_value(&json!("18446744073709551615"), 4), "18446744073709551615");
         assert_eq!(format_value(&json!(-42), 4), "-42");
         // toFixed: ties away from zero on the exact value.
-        for (x, f, s) in [(1.25, 1, "1.3"), (1.35, 1, "1.4"), (-1.25, 1, "-1.3"), (0.05, 1, "0.1"), (2.5, 0, "3"), (0.0, 2, "0.00"), (-0.04, 1, "-0.0"), (1e-7, 4, "0.0000")] {
+        for (x, f, s) in [
+            (1.25, 1, "1.3"),
+            (1.35, 1, "1.4"),
+            (-1.25, 1, "-1.3"),
+            (0.05, 1, "0.1"),
+            (2.5, 0, "3"),
+            (0.0, 2, "0.00"),
+            (-0.04, 1, "-0.0"),
+            (1e-7, 4, "0.0000"),
+        ] {
             assert_eq!(to_fixed(x, f), s, "{x}.toFixed({f})");
         }
     }
@@ -637,8 +677,16 @@ mod tests {
     #[test]
     fn series_names() {
         let s = SeriesEntry {
-            uid: "1.2".into(), number: Some(3), description: "T1 MPRAGE".into(), modality: "MR".into(), study_uid: "1".into(),
-            study_description: "Brain".into(), study_date: "20240502".into(), patient: String::new(), images: 176, files: Vec::new(),
+            uid: "1.2".into(),
+            number: Some(3),
+            description: "T1 MPRAGE".into(),
+            modality: "MR".into(),
+            study_uid: "1".into(),
+            study_description: "Brain".into(),
+            study_date: "20240502".into(),
+            patient: String::new(),
+            images: 176,
+            files: Vec::new(),
         };
         assert_eq!(series_label(&s, false), "3 · T1 MPRAGE · MR · 176 images");
         assert_eq!(series_label(&s, true), "2024-05-02 Brain — 3 · T1 MPRAGE · MR · 176 images");

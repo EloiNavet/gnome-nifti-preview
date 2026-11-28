@@ -9,8 +9,10 @@
 
 use crate::error::{bail, PreviewError, Result};
 
-/// Largest image decoded (pixels), checked before allocating.
-const MAX_PIXELS: usize = 1 << 28;
+/// Largest image decoded (pixels), checked before allocating (4 Mpixels in
+/// the fuzzing build, which decodes every frame whatever size a DICOM header
+/// would give, and where the sanitiser makes a large one outlast the limit).
+const MAX_PIXELS: usize = if cfg!(fuzzing) { 1 << 22 } else { 1 << 28 };
 
 pub struct Decoded {
     pub width: usize,
@@ -32,7 +34,6 @@ impl Decoded {
     pub fn declares_ycbcr(&self) -> bool {
         self.components == 3 && (self.jfif || self.adobe_transform.is_some_and(|t| t != 0))
     }
-
 }
 
 fn corrupt(what: impl std::fmt::Display) -> PreviewError {
@@ -40,9 +41,8 @@ fn corrupt(what: impl std::fmt::Display) -> PreviewError {
 }
 
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
-    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
-    54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43,
+    36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 #[derive(Clone)]
@@ -179,7 +179,11 @@ impl<'a> Bits<'a> {
             return 0;
         }
         let v = self.get(s) as i32;
-        if v < (1 << (s - 1)) { v - (1 << s) + 1 } else { v }
+        if v < (1 << (s - 1)) {
+            v - (1 << s) + 1
+        } else {
+            v
+        }
     }
 
     /// At a restart: drop the bits left, step over the RSTn marker.
@@ -229,6 +233,12 @@ struct Frame {
 }
 
 pub fn decode(data: &[u8]) -> Result<Decoded> {
+    decode_sized(data, None)
+}
+
+/// As [`decode`], refusing from its frame header a frame that is not
+/// `size` (columns, rows) pixels.
+pub fn decode_sized(data: &[u8], size: Option<(usize, usize)>) -> Result<Decoded> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(corrupt("no start of image"));
     }
@@ -286,7 +296,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
                 if frame.is_some() {
                     return Err(corrupt("two frame headers"));
                 }
-                frame = Some(read_sof(seg, marker == 0xC3)?);
+                frame = Some(read_sof(seg, marker == 0xC3, size)?);
             }
             0xC2 => bail!("unsupported_format", "Progressive JPEG in DICOM is not supported"),
             0xC5..=0xC7 => bail!("unsupported_format", "Hierarchical JPEG in DICOM is not supported"),
@@ -352,7 +362,11 @@ fn upsample(comp: &Component, width: usize, height: usize, hmax: usize, vmax: us
                 let ix = x / 2;
                 let this = colsum(ix);
                 let v = if x % 2 == 0 {
-                    if ix == 0 { (this * 4 + 8) >> 4 } else { (this * 3 + colsum(ix - 1) + 8) >> 4 }
+                    if ix == 0 {
+                        (this * 4 + 8) >> 4
+                    } else {
+                        (this * 3 + colsum(ix - 1) + 8) >> 4
+                    }
                 } else if ix + 1 >= dw {
                     (this * 4 + 7) >> 4
                 } else {
@@ -405,13 +419,17 @@ fn read_dht(mut seg: &[u8], dc: &mut [Option<Huffman>; 4], ac: &mut [Option<Huff
             return Err(corrupt("short Huffman table"));
         }
         let table = Huffman::new(&counts, seg[17..17 + total].to_vec())?;
-        if tc == 0 { dc[th] = Some(table) } else { ac[th] = Some(table) }
+        if tc == 0 {
+            dc[th] = Some(table)
+        } else {
+            ac[th] = Some(table)
+        }
         seg = &seg[17 + total..];
     }
     Ok(())
 }
 
-fn read_sof(seg: &[u8], lossless: bool) -> Result<Frame> {
+fn read_sof(seg: &[u8], lossless: bool, size: Option<(usize, usize)>) -> Result<Frame> {
     if seg.len() < 6 {
         return Err(corrupt("short frame header"));
     }
@@ -429,6 +447,7 @@ fn read_sof(seg: &[u8], lossless: bool) -> Result<Frame> {
     if width == 0 || nc == 0 || nc > 4 || seg.len() < 6 + 3 * nc {
         return Err(corrupt("bad frame header"));
     }
+    super::frame_size(size, width, height)?;
     if width.saturating_mul(height).saturating_mul(nc) > MAX_PIXELS {
         bail!("too_large", "JPEG image too large ({width} × {height})");
     }
@@ -729,6 +748,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_of_another_size_is_refused_from_its_header() {
+        let data = include_bytes!("testdata/gray8.jpg");
+        assert!(decode_sized(data, Some((8, 8))).is_ok());
+        let e = decode_sized(data, Some((8, 9))).err().unwrap();
+        assert!(e.code == "corrupt_data" && e.message.contains("8 × 8, the header says 8 × 9"), "{e}");
+        // Found by fuzzing: 673 bytes that declare 4104 × 16648 pixels.
+        let e = decode_sized(include_bytes!("testdata/oversized_frame.jpg"), Some((7, 9))).err().unwrap();
+        assert!(e.message.contains("4104 × 16648, the header says 7 × 9"), "{e}");
+    }
+
+    #[test]
     fn a_component_without_samples_fails_cleanly() {
         // Found by fuzzing: an empty component broke the upsampling.
         let _ = decode(include_bytes!("testdata/empty_component.jpg"));
@@ -760,7 +790,12 @@ mod tests {
                     px(x, y - 1)
                 } else {
                     let (a, b, c) = (px(x - 1, y), px(x, y - 1), px(x - 1, y - 1));
-                    match predictor { 1 => a, 2 => b, 4 => a + b - c, _ => (a + b) >> 1 }
+                    match predictor {
+                        1 => a,
+                        2 => b,
+                        4 => a + b - c,
+                        _ => (a + b) >> 1,
+                    }
                 };
                 let d = (px(x, y) - pred).rem_euclid(256);
                 let d = if d >= 128 { d - 256 } else { d };

@@ -53,9 +53,7 @@ fn write(name: &str, datatype: i16, voxel: impl Fn([usize; 3]) -> Vec<u8>) -> Te
 #[test]
 fn linear_function_survives_resampling() {
     let a = affine();
-    let path = write("linear.nii", 16, |v| {
-        (linear(voxel_to_world(&a, v.map(|x| x as f64))) as f32).to_le_bytes().to_vec()
-    });
+    let path = write("linear.nii", 16, |v| (linear(voxel_to_world(&a, v.map(|x| x as f64))) as f32).to_le_bytes().to_vec());
     let mut vol = Volume::open(&path).unwrap();
     vol.ensure_data().unwrap();
     let plans = vol.plans("neurological").unwrap();
@@ -176,9 +174,7 @@ fn protocol_grid_cursor_and_values() {
     use gnome_nifti_preview::server::{respond, Session};
     use serde_json::{json, Value};
     let a = affine();
-    let path = write("protocol.nii", 16, |v| {
-        (linear(voxel_to_world(&a, v.map(|x| x as f64))) as f32).to_le_bytes().to_vec()
-    });
+    let path = write("protocol.nii", 16, |v| (linear(voxel_to_world(&a, v.map(|x| x as f64))) as f32).to_le_bytes().to_vec());
     let mut s = Session::new(0);
     let mut ask = |req: Value| respond(&mut s, req.to_string().as_bytes()).0;
     let open = ask(json!({"id": 1, "op": "open", "path": *path}));

@@ -9,7 +9,7 @@ The process exits on EOF or after `close`.
 On start the backend writes:
 
 ```json
-{"event":"hello","protocol":2,"version":"0.2.1","pid":1234,"backend":"rust",
+{"event":"hello","protocol":2,"version":"0.3.0","pid":1234,"backend":"rust",
  "sandbox":{"data_limit":4630511616,"no_new_privs":true,"seccomp":true,"landlock":7}}
 ```
 
@@ -40,8 +40,8 @@ adds `"about"` to the error: sections for the viewer's panel, each
 | `set_volume` | `volume` (clamped) | 4D images, not spectroscopy: `volume` (the one asked, or shown when ready), `shown`, `n_volumes`, `ready`, `progress` (0 to 1), `time` (`volume` × repetition time for a 4D series, else null); when `ready`, also what `load` returns for that volume. `ready: false`: the volume is still being decompressed (gzip), the one shown does not change; ask again |
 | `timecourse` | `ijk` (grid point) | `ijk`, `voxel` (nearest voxel, null outside the image), `values` (one per volume: the physical value at display precision, null for NaN/Inf or a volume not decompressed yet), `complete`, `progress`, `volume` (shown), `repetition_time`, `time_units`; `too_large` above 65 536 volumes |
 | `set_display` | optional `mode`, `colormap`, `cursor` (grid point before the change), `palette`, `window` (`[low, high]` in physical values, or null for the automatic window) | `mode`, `requested_mode`, `grid`, `plans`, `colormap`, `palette`, `effective_colormap` and `display_window` (if loaded); with `cursor`, the same anatomical point on the new grid (clamped) |
-| `slice` | `view`, `index` (clamped), optional `colormap` | `view`, `index`, `width`, `height`, `colormap`, `format: "rgb8"`, `bytes` + pixels |
-| `value` | `ijk` (grid point) | `ijk`, `world` (mm, whatever the spatial unit of the header), `voxel` (nearest voxel, null outside the image), `value` (of that voxel, exact for integer data; null for NaN/Inf or outside); `rgb` for RGB images; in a label map and outside label 0, also `label_name` (from the colour table, when it has the label), `label_voxels` and `label_volume_mm3` (voxels of the volume shown with that label) |
+| `slice` | `view`, `index` (clamped), optional `colormap`, `projection` (`max`: a maximum intensity projection), `slab` (with `projection`: its thickness in mm about slice `index`; the whole image without it) | `view`, `index`, `width`, `height`, `colormap`, `format: "rgb8"`, `bytes` + pixels; with `projection`, also `projection`, `slab` (or null) and `slices` (the first and last slices it takes) |
+| `value` | `ijk` (grid point); optional `projection`, `slab` (as `slice`) and then `view` | `ijk` (with `projection`: the grid point of the view's ray through `ijk` where the maximum is, the value the projection shows there; also `projection`), `world` (mm, whatever the spatial unit of the header), `voxel` (nearest voxel, null outside the image), `value` (of that voxel, exact for integer data; null for NaN/Inf or outside); `rgb` for RGB images; in a label map and outside label 0, also `label_name` (from the colour table, when it has the label), `label_voxels` and `label_volume_mm3` (voxels of the volume shown with that label) |
 | `spectrum` | optional `ijk` (grid point; the centre voxel without it) | spectroscopy files only: `voxel` (null outside the image), `unit` (`ppm`, `hz` or `points`), `first`, `last` (axis of the first and last points, linear between), `points`, `real`, `magnitude` (arrays), `default_range` (`[0.2, 4.2]` for 1H, else null), `default_part` (`real` for 1H, else `magnitude`), `transients` (averaged) |
 | `labels` | – | segmentations: `labels` (in increasing order: `label`, `name` (from the colour table, or null), `rgb`, `voxels`, `volume_mm3`) of the volume shown, `complete` (false beyond 4 096 different values), `scheme` |
 | `ping` | – | `pong` |
@@ -58,6 +58,14 @@ or RGB images). The grey levels use `display_window`: the window set with
 `dicom_window: auto`), else with `window_volume: first` that of volume 0
 (`first`), else that of the volume shown (`auto`, the `stats.window`). A DICOM
 image in MONOCHROME1 is drawn inverted (low values white).
+
+A maximum projection (`projection: "max"`) shows at each pixel of a view the
+largest value along its axis, over every slice or over those of a slab at
+least `slab` mm thick centred on slice `index` (an odd number of slices, cut
+at the edges of the image), with the colours of a slice: the grey levels of
+`display_window`, or for a label map the largest label. A colour image shown
+in colour has none (`bad_request`); its grey levels have. The fields are
+optional: clients that do not send them get slices, as before.
 
 `load` also gives `label_cursor` for a segmentation whose labels miss a plane
 through the centre of the grid (a hippocampus, a few lesions): the grid point
@@ -125,10 +133,23 @@ a resampled grid finer than the acquired slices).
 `qform_code`/`qform`, `sform_code`/`sform`, `affine_source`
 (`sform`/`qform`/`none`), `affine` (4×4), `orientation` (e.g. `LPS`, or
 `unknown`), `orientation_known`, `obliquity_deg`, `intent`, `intent_code`,
-`descrip`, `warnings` (shown to the user: orientation, obliquity, spectra, and
+`descrip`, `warnings` (shown to the user: orientation, obliquity, a qform and
+a sform that do not agree, spectra, and
 for DICOM what assembling the image found: images left out, missing slices,
 irregular spacing, echoes given no times, a VOI LUT not applied...) and
 `header_fixes` (repairs applied to an out-of-spec header).
+
+`bids` is null, except for a NIfTI image whose JSON sidecars tell something of
+its acquisition: `rows` (`[key, value]` in display order, values with their
+units: `Scanner`, `Field`, `Protocol`, `Sequence`, `Task`, `TR`, `TE`, `TI`,
+`Flip angle`, `Phase encoding`, `Tracer`, `Injected`, `Units`, each only when
+a sidecar has it). The sidecars are the file of the image's name with `.json`
+instead of `.nii` or `.nii.gz` and, in a BIDS dataset (a folder with a
+`dataset_description.json`, the image's or one of the five above it), those
+the inheritance principle of BIDS gives the image, from the dataset's root
+down (on a network file system, the image's own sidecar only: no folder is
+listed). A sidecar that cannot be used (not JSON, larger than 1 MiB) is said in
+`warnings`. Clients that do not know the field ignore it.
 
 `storage` tells where the file is: `network` (a network file system: NFS,
 SMB/CIFS, sshfs, GVfs…), `fs` (its type, as the kernel names it) and
@@ -158,8 +179,8 @@ views show the magnitude of the first time point.
 ## Stats
 
 `stats` contains `window` (`low`, `high`, `status` ∈ `ok`/`constant`/`no_finite`),
-`labels` (`is_labels`, `binary`, `n_labels`, `reason`, `scheme`: `binary`, `freesurfer`, `custom` or `random`), `non_finite`,
-`non_finite_exact`, `min`, `max` and `notes` (shown to the user).
+`labels` (`is_labels`, `binary`, `n_labels`, `reason`, `scheme`: `binary`, `freesurfer`, `custom`, `sidecar` (the `_dseg.tsv` of a NIfTI segmentation, beside it or inherited in a BIDS dataset: used unless `label_colors` or `label_lut` ask for something else) or `random`), `non_finite`,
+`non_finite_exact`, `min`, `max`, `notes` (shown to the user) and `histogram` (`low`, `high`, `counts`: how many values of the sample the statistics are made of fall in each of 64 classes from the smallest to the largest, the largest in the last; null for the colours of an RGB image, or fewer than two different values).
 
 Scalar `value` readouts and `stats.min`/`stats.max` are JSON numbers, or null
 for non-finite values. Unscaled integers and integral labels outside JavaScript's exact integer

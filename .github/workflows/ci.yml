@@ -51,6 +51,13 @@ jobs:
         run: |
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --all-targets --locked --no-default-features -- -D warnings
+      - name: Format (backend/rustfmt.toml; the library, nitty and the fuzzing targets)
+        if: matrix.toolchain == 'stable'
+        working-directory: backend
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
       - name: Sandbox applied on this kernel
         working-directory: backend
         run: echo '{"id":1,"op":"ping"}' | cargo run --release --locked -q -- serve | head -n1
@@ -94,6 +101,7 @@ jobs:
         working-directory: backend
         env:
           NITTY_REQUIRE_TMUX: 1
+          NITTY_REQUIRE_TMUX_OCTANTS: 1
           NITTY_REQUIRE_PTY: 1
           NITTY_REQUIRE_SANDBOX: 1
         run: |
@@ -103,6 +111,7 @@ jobs:
         working-directory: backend
         env:
           NITTY_REQUIRE_TMUX: 1
+          NITTY_REQUIRE_TMUX_OCTANTS: 1
           NITTY_REQUIRE_PTY: 1
           NITTY_REQUIRE_SANDBOX: 1
         run: cargo test -p nitty --release --locked
@@ -170,7 +179,7 @@ jobs:
         run: git ls-files -z '*.sh' | xargs -0 shellcheck -x -S warning
 
   fuzz:
-    name: Fuzz the file reader, the decoders and nitty's input and encoders (2 + 1 + 1 minutes)
+    name: Fuzz the file reader, the decoders, the BIDS readers and nitty's input and encoders (2 + 1 + 1 + 1 minutes)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -185,7 +194,7 @@ jobs:
         working-directory: backend
         run: |
           # The prebuilt cargo-fuzz is a musl binary: name the target explicitly.
-          for run in "open_load_render 120" "decoders 60" "terminal 60"; do
+          for run in "open_load_render 120" "decoders 60" "sidecars 60" "terminal 60"; do
             read -r target seconds <<< "$run"
             if ! cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" /tmp/corpus -- -max_total_time="$seconds" -rss_limit_mb=4096 -timeout=20 > /tmp/fuzz.log 2>&1; then
               tail -n 80 /tmp/fuzz.log

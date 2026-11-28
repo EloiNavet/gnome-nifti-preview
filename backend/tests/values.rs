@@ -36,15 +36,29 @@ fn scaling_compensates_before_reducing_display_precision() {
                 let stored_slope = if version == 1 { slope as f32 as f64 } else { slope };
                 let raw_value = |i| {
                     let v = i as f64 * raw_unit;
-                    if dtype == 16 { v as f32 as f64 } else { v }
+                    if dtype == 16 {
+                        v as f32 as f64
+                    } else {
+                        v
+                    }
                 };
                 let expected: Vec<f32> = (1..=8).map(|i| (raw_value(i) * stored_slope + 10.0) as f32).collect();
-                let data: Vec<u8> = (1..=8).flat_map(|i| {
-                    let x = raw_value(i);
-                    if dtype == 16 {
-                        if be { (x as f32).to_be_bytes().to_vec() } else { (x as f32).to_le_bytes().to_vec() }
-                    } else if be { x.to_be_bytes().to_vec() } else { x.to_le_bytes().to_vec() }
-                }).collect();
+                let data: Vec<u8> = (1..=8)
+                    .flat_map(|i| {
+                        let x = raw_value(i);
+                        if dtype == 16 {
+                            if be {
+                                (x as f32).to_be_bytes().to_vec()
+                            } else {
+                                (x as f32).to_le_bytes().to_vec()
+                            }
+                        } else if be {
+                            x.to_be_bytes().to_vec()
+                        } else {
+                            x.to_le_bytes().to_vec()
+                        }
+                    })
+                    .collect();
                 let path = write("compensated.nii", n.file(&data));
                 let mut v = Volume::open(&path).unwrap();
                 for (i, &want) in expected.iter().enumerate() {
@@ -78,7 +92,13 @@ fn large_label_identifiers_stay_distinct() {
     for z in 0..4 {
         for _y in 0..4 {
             for x in 0..4 {
-                let v: u32 = if z == 0 { 0 } else if x < 2 { A } else { B };
+                let v: u32 = if z == 0 {
+                    0
+                } else if x < 2 {
+                    A
+                } else {
+                    B
+                };
                 data.extend(v.to_le_bytes());
             }
         }
@@ -109,29 +129,59 @@ fn large_label_identifiers_stay_distinct() {
 /// reference's float conversions. Exercise both formats, byte orders and gzip.
 #[test]
 fn exact_scalar_labels_and_metadata() {
-    for (dtype, a, b) in [(768, 1i128 << 24, (1 << 24) + 1),
+    for (dtype, a, b) in [
+        (768, 1i128 << 24, (1 << 24) + 1),
         (1024, 1 << 53, (1 << 53) + 1),
         (1024, i64::MAX as i128 - 1, i64::MAX as i128),
         (1280, u64::MAX as i128 - 1, u64::MAX as i128),
-        (64, 1 << 24, (1 << 24) + 1)] {
+        (64, 1 << 24, (1 << 24) + 1),
+    ] {
         for version in [1, 2] {
             for be in [false, true] {
                 for compressed in [false, true] {
                     let mut n = Nifti::new(&[2, 2, 2], dtype);
                     n.version = version;
                     n.big_endian = be;
-                    let data: Vec<u8> = (0..8).flat_map(|i| {
-                        let v = if i % 2 == 0 { a } else { b };
-                        match dtype {
-                            768 => if be { (v as u32).to_be_bytes().to_vec() } else { (v as u32).to_le_bytes().to_vec() },
-                            64 => if be { (v as f64).to_be_bytes().to_vec() } else { (v as f64).to_le_bytes().to_vec() },
-                            _ => if be { (v as u64).to_be_bytes().to_vec() } else { (v as u64).to_le_bytes().to_vec() },
-                        }
-                    }).collect();
+                    let data: Vec<u8> = (0..8)
+                        .flat_map(|i| {
+                            let v = if i % 2 == 0 { a } else { b };
+                            match dtype {
+                                768 => {
+                                    if be {
+                                        (v as u32).to_be_bytes().to_vec()
+                                    } else {
+                                        (v as u32).to_le_bytes().to_vec()
+                                    }
+                                }
+                                64 => {
+                                    if be {
+                                        (v as f64).to_be_bytes().to_vec()
+                                    } else {
+                                        (v as f64).to_le_bytes().to_vec()
+                                    }
+                                }
+                                _ => {
+                                    if be {
+                                        (v as u64).to_be_bytes().to_vec()
+                                    } else {
+                                        (v as u64).to_le_bytes().to_vec()
+                                    }
+                                }
+                            }
+                        })
+                        .collect();
                     let bytes = n.file(&data);
                     let bytes = if compressed { common::gz(&bytes) } else { bytes };
                     let path = write(if compressed { "exact.nii.gz" } else { "exact.nii" }, bytes);
-                    let wire = |v: i128| if v > (1 << 53) - 1 { json!(v.to_string()) } else if dtype == 64 { json!(v as f64) } else { json!(v as u64) };
+                    let wire = |v: i128| {
+                        if v > (1 << 53) - 1 {
+                            json!(v.to_string())
+                        } else if dtype == 64 {
+                            json!(v as f64)
+                        } else {
+                            json!(v as u64)
+                        }
+                    };
                     let mut s = Session::new(0);
                     let mut ask = |req: Value| respond(&mut s, req.to_string().as_bytes()).0;
                     let opened = ask(json!({"id":1,"op":"open","path":*path,"mode":"stored"}));
@@ -283,7 +333,11 @@ fn dump_writes_little_endian() {
         (16, floats.iter().flat_map(|x| x.to_be_bytes()).collect(), floats.iter().flat_map(|x| x.to_le_bytes()).collect()),
         (4, shorts.iter().flat_map(|x| x.to_be_bytes()).collect(), shorts.iter().flat_map(|x| x.to_le_bytes()).collect()),
         // complex64: (re, im) pairs of float32.
-        (32, floats.iter().chain(&floats).flat_map(|x| x.to_be_bytes()).collect(), floats.iter().chain(&floats).flat_map(|x| x.to_le_bytes()).collect()),
+        (
+            32,
+            floats.iter().chain(&floats).flat_map(|x| x.to_be_bytes()).collect(),
+            floats.iter().chain(&floats).flat_map(|x| x.to_le_bytes()).collect(),
+        ),
         (128, (0..24u8).collect(), (0..24u8).collect()),
     ];
     for (datatype, stored, expected) in cases {

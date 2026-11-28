@@ -29,8 +29,7 @@ pub struct LabelInfo {
     pub scheme: &'static str,
 }
 
-pub const NOT_LABELS: LabelInfo =
-    LabelInfo { is_labels: false, binary: false, n_labels: 0, reason: "intensity", ids: Vec::new(), scheme: "" };
+pub const NOT_LABELS: LabelInfo = LabelInfo { is_labels: false, binary: false, n_labels: 0, reason: "intensity", ids: Vec::new(), scheme: "" };
 
 /// A centre slice: rows, columns and the voxel index of (row, column).
 type SliceAt<'a> = (usize, usize, Box<dyn Fn(usize, usize) -> usize + 'a>);
@@ -52,11 +51,8 @@ pub fn detect(
     // The three centre slices, laid out like numpy's data[x,:,:], data[:,y,:], data[:,:,z]
     // (rows, cols) so that horizontal neighbour pairs match the reference.
     let (cx, cy, cz) = (nx / 2, ny / 2, nz / 2);
-    let slices: [SliceAt<'_>; 3] = [
-        (ny, nz, Box::new(move |r, c| idx(cx, r, c))),
-        (nx, nz, Box::new(move |r, c| idx(r, cy, c))),
-        (nx, ny, Box::new(move |r, c| idx(r, c, cz))),
-    ];
+    let slices: [SliceAt<'_>; 3] =
+        [(ny, nz, Box::new(move |r, c| idx(cx, r, c))), (nx, nz, Box::new(move |r, c| idx(r, cy, c))), (nx, ny, Box::new(move |r, c| idx(r, c, cz)))];
 
     // Piecewise-constant test on the centre slices first: it rejects noisy
     // intensity images cheaply, before the whole-volume sample is examined.
@@ -83,8 +79,12 @@ pub fn detect(
     let mut labels = HashSet::new();
     let mut ids: HashSet<i128> = HashSet::new();
     let mut add = |v: VoxelValue| {
-        if !v.is_finite() { return true; }
-        if !v.is_integral() || v.is_negative() { return false; }
+        if !v.is_finite() {
+            return true;
+        }
+        if !v.is_integral() || v.is_negative() {
+            return false;
+        }
         if !v.is_zero() {
             labels.insert(v.key());
             ids.insert(v.label_id());
@@ -94,14 +94,20 @@ pub fn detect(
     for (rows, cols, at) in &slices {
         for r in 0..*rows {
             for c in 0..*cols {
-                if !add(get(at(r, c))) { return NOT_LABELS; }
+                if !add(get(at(r, c))) {
+                    return NOT_LABELS;
+                }
             }
         }
     }
     for v in sample {
-        if !add(v) { return NOT_LABELS; }
+        if !add(v) {
+            return NOT_LABELS;
+        }
     }
-    if labels.is_empty() { return NOT_LABELS; }
+    if labels.is_empty() {
+        return NOT_LABELS;
+    }
     let mut ids: Vec<i128> = ids.into_iter().collect();
     ids.sort_unstable();
 
@@ -163,12 +169,7 @@ pub fn label_color(label: i128) -> [u8; 3] {
 /// RGB image of a label slice (exact values: identifiers above 2^24 keep
 /// their own colour). Background and non-finite voxels are black; labels a
 /// colour table has take its colour, the others the generic palette.
-pub fn colorize(
-    values: impl ExactSizeIterator<Item = VoxelValue>,
-    binary: bool,
-    table: Option<&crate::lut::Table>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+pub fn colorize(values: impl ExactSizeIterator<Item = VoxelValue>, binary: bool, table: Option<&crate::lut::Table>, out: &mut Vec<u8>) -> Result<()> {
     out.clear();
     out.try_reserve_exact(values.len() * 3).map_err(|_| PreviewError::new("too_large", "Not enough memory to preview this image."))?;
     let mut cache: HashMap<i128, [u8; 3]> = HashMap::new();

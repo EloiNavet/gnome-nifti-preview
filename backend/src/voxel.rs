@@ -46,9 +46,7 @@ impl VoxelValue {
     pub fn key(self) -> (u8, u128) {
         match self {
             Self::Integer(v) => (0, v as u128),
-            Self::Float(v) if v.is_finite() && v.fract() == 0.0 && v >= i128::MIN as f64 && v < i128::MAX as f64 => {
-                (0, (v as i128) as u128)
-            }
+            Self::Float(v) if v.is_finite() && v.fract() == 0.0 && v >= i128::MIN as f64 && v < i128::MAX as f64 => (0, (v as i128) as u128),
             Self::Float(v) => (1, v.to_bits() as u128),
         }
     }

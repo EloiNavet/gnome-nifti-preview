@@ -213,3 +213,15 @@ def test_axis_codes_and_world(marker, write):
     assert vol.header_info()["orientation"] == "LPS"
     world = orientation.voxel_to_world(vol.affine, [0, 0, 0])
     np.testing.assert_allclose(world, a[:3, 3])
+
+
+def test_resampled_grid_points_are_bounded():
+    """As the backend: a tiny image whose affine has a microscopic voxel axis
+    gets a grid of at most 128³ points, a larger one at most 64 points a voxel
+    (found by fuzzing: a 6 × 5 × 4 file had a grid of 663 × 677 × 1547)."""
+    c = s = np.sqrt(0.5)
+    a = np.array([[1e-3 * c, -s * c, s * s, 0.0], [1e-3 * s, c * c, -c * s, 0.0], [0.0, s, c, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    g = orientation.Grid.world(a, (6, 5, 4))
+    assert int(np.prod(g.shape)) <= orientation.RESAMPLED_GRID_POINTS, g.shape
+    g = orientation.Grid.world(a, (60, 50, 40))
+    assert orientation.RESAMPLED_GRID_POINTS < int(np.prod(g.shape)) <= 64 * 60 * 50 * 40, g.shape

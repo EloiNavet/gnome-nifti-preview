@@ -27,7 +27,8 @@ pub fn looks_like(probe: &[u8]) -> bool {
     let first = probe.split(|&c| c == b'\n').next().unwrap_or(&[]);
     let Ok(first) = std::str::from_utf8(first) else { return false };
     let key = first.split('=').next().unwrap_or("").trim();
-    first.contains('=') && matches!(key, "ObjectType" | "NDims" | "Comment" | "ObjectSubType" | "FormTypeName")
+    first.contains('=')
+        && matches!(key, "ObjectType" | "NDims" | "Comment" | "ObjectSubType" | "FormTypeName")
         && (key != "ObjectType" || first.split('=').nth(1).is_some_and(|v| v.trim() == "Image"))
 }
 
@@ -108,9 +109,7 @@ pub fn parse(text: &[u8], data_start: u64, path: &Path, file_size: u64) -> Resul
     }
     let get = |k: &str| pairs.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
     let yes = |k: &str| get(k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let numbers = |k: &str| -> Option<Vec<f64>> {
-        get(k).map(|v| v.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect())
-    };
+    let numbers = |k: &str| -> Option<Vec<f64>> { get(k).map(|v| v.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect()) };
     if get("ObjectType").is_some_and(|t| t != "Image") {
         bail!("unsupported_format", "MetaImage object of type {} is not an image", clean_text(get("ObjectType").unwrap()));
     }
@@ -159,9 +158,7 @@ pub fn parse(text: &[u8], data_start: u64, path: &Path, file_size: u64) -> Resul
         let s = spacing.get(i).copied().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
         zooms[i] = s;
         let dir: [f64; 3] = match &matrix {
-            Some(m) if m.len() >= ndims * ndims && i < ndims => {
-                std::array::from_fn(|r| if r < ndims { m[i * ndims + r] } else { 0.0 })
-            }
+            Some(m) if m.len() >= ndims * ndims && i < ndims => std::array::from_fn(|r| if r < ndims { m[i * ndims + r] } else { 0.0 }),
             _ => std::array::from_fn(|r| if r == i { 1.0 } else { 0.0 }),
         };
         if !dir.iter().all(|x| x.is_finite()) {
@@ -202,7 +199,8 @@ pub fn parse(text: &[u8], data_start: u64, path: &Path, file_size: u64) -> Resul
         let offset = start + header_size.max(0) as u64;
         let size = if local { file_size } else { std::fs::metadata(&data_path).map(|m| m.len()).unwrap_or(0) };
         let compressed_size = get("CompressedDataSize").and_then(|v| v.parse().ok()).unwrap_or(size.saturating_sub(offset));
-        layout.decoder = Some(Decoder(std::sync::Arc::new(Zlib { path: data_path.clone(), root, offset, bytes: total, compressed: compressed_size })));
+        layout.decoder =
+            Some(Decoder(std::sync::Arc::new(Zlib { path: data_path.clone(), root, offset, bytes: total, compressed: compressed_size })));
     } else if local {
         if header_size == -1 {
             layout.from_end = true;

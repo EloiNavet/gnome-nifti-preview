@@ -265,9 +265,30 @@ xdotool key o; sleep 0.4; xdotool key o; sleep 0.4    # stored, back to neurolog
 xdotool key v
 for _ in $(seq 40); do grep -q 'active view coronal' "$LOG" && break; sleep 0.05; done
 grep -q 'active view coronal' "$LOG" && ok "V makes the next view the active one" || fail "V did nothing"
+grep -q 'histogram shown' "$LOG" && ok "the histogram is in the panel" || fail "no histogram in the panel"
 shot "$win" "05-keyboard-view"
 xdotool key Next
 shot_changed "$win" "06-keyboard-page-down" "$OUT/05-keyboard-view.png" && ok "Page Down then moves that view" || fail "Page Down changed nothing"
+# Zoom: Ctrl + wheel over the axial view (two steps of √2), + once more, then
+# = for the whole image again.
+logged() { for _ in $(seq 40); do grep -q "$1" "$LOG" && return 0; sleep 0.05; done; return 1; }
+xdotool mousemove "$ax" "$ay"
+xdotool keydown ctrl click 4 click 4 keyup ctrl
+logged 'zoom ×2.00' && ok "Ctrl + wheel zooms the views" || fail "Ctrl + wheel did not zoom"
+shot_changed "$win" "07-zoomed" "$OUT/06-keyboard-page-down.png" && ok "the zoomed views are drawn" || fail "zooming changed nothing on screen"
+xdotool key plus
+logged 'zoom ×2.83' && ok "+ zooms in" || fail "+ did not zoom"
+xdotool key equal
+logged 'zoom ×1.00' && ok "= shows the whole image again" || fail "= did not undo the zoom"
+shot_changed "$win" "08-zoom-undone" "$OUT/07-zoomed.png" && ok "the whole views are drawn again" || fail "undoing the zoom changed nothing on screen"
+# Maximum projection: Shift+M, a thinner slab (<), then the slices again.
+xdotool key shift+m
+logged 'projection MIP after' && ok "Shift+M: the maximum projection" || fail "Shift+M did nothing"
+shot_changed "$win" "09-projection" "$OUT/08-zoom-undone.png" && ok "the projections are drawn" || fail "the projection changed nothing on screen"
+xdotool key less
+logged 'projection MIP 80 mm' && ok "< makes the slab thinner" || fail "< did nothing"
+xdotool key shift+m
+logged 'projection off' && ok "Shift+M again: the slices" || fail "Shift+M did not end the projection"
 close_with_space "$win" 'sub-001_T1w.nii.gz' && ok "Space closes the preview" || fail "Space did not close the preview"
 wait_backends 0 && ok "backend exited after close" || fail "backend still running ($(backends))"
 
@@ -292,6 +313,14 @@ for f in "sub-001_dseg.nii.gz" "sub-001_bold.nii.gz" "sub 001 with spaces.nii" "
         sleep 0.8
         shot "$win" "10-$(echo "$f" | tr ' ' '_' | sed 's/\.nii.*//')"
         ok "$f previewed"
+        # A 4D image: P plays its volumes (the slider and the time course move), P stops.
+        if [ "$f" = sub-001_bold.nii.gz ]; then
+            xdotool key p
+            logged 'playing on' && ok "P plays the volumes" || fail "P did not play the volumes"
+            shot_changed "$win" "10-bold-playing" "$OUT/10-sub-001_bold.png" && ok "the volumes move" || fail "playing changed nothing on screen"
+            xdotool key p
+            logged 'playing off' && ok "P again stops" || fail "P did not stop"
+        fi
         close_with_space "$win" "$f" || fail "$f did not close"
     else
         fail "$f: no window"

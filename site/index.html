@@ -111,6 +111,9 @@
     <li><span class="k"><kbd>Hover</kbd></span><span>Value under the pointer — label and volume in cm³ on a segmentation</span></li>
     <li><span class="k"><kbd>Click</kbd></span><span>Navigate — the other views follow</span></li>
     <li><span class="k"><kbd>Right-drag</kbd></span><span>Brightness and contrast (double right-click: back to automatic)</span></li>
+    <li><span class="k"><kbd>P</kbd></span><span>4D: play the volumes, five a second (again: stop)</span></li>
+    <li><span class="k"><kbd>Shift</kbd> + <kbd>M</kbd></span><span>Maximum intensity projection of each view (<kbd>&lt;</kbd> <kbd>&gt;</kbd>: a slab about the cursor)</span></li>
+    <li><span class="k"><kbd>Ctrl</kbd> + <kbd>Scroll</kbd></span><span>Zoom the three views around the pointer (middle-drag moves them, double click undoes it)</span></li>
     <li><span class="k"><kbd>← →</kbd></span><span>Previous or next file</span></li>
     <li><span class="k"><kbd>O</kbd></span><span>Neurological, radiological or stored orientation</span></li>
     <li><span class="k"><kbd>L</kbd></span><span>Colours or grayscale for segmentations and RGB images; real part or magnitude of a spectrum</span></li>
@@ -130,7 +133,8 @@
   <pre>nitty T1w.nii.gz        <span class="c"># the viewer (q quits, ? lists the keys)</span>
 nitty -p T1w.nii.gz     <span class="c"># a quick look: the three views, printed</span></pre>
   <p class="note">Terminals that draw images (Kitty, Ghostty, WezTerm, iTerm2, Konsole, foot, xterm with Sixel)
-     get real pictures; the others (GNOME Terminal, Ptyxis, the Linux console, tmux) get coloured half-blocks.
+     get real pictures; GNOME Terminal and Ptyxis get octants (2 × 4 coloured blocks per character);
+     the others (the Linux console, tmux) get coloured half-blocks.
      <a href="https://github.com/EloiNavet/gnome-nifti-preview#in-a-terminal">More in the README</a>.</p>
 
   <footer>

@@ -85,9 +85,14 @@ fn inside_tmux() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let screen = t.until(15, "? help");
         assert!(screen.contains("Axial 18/35") && screen.contains("voxel 20 24 18"), "{screen}");
-        // tmux answers for itself: text cells, or Sixel when tmux draws it.
-        assert!(screen.contains("blocks") || screen.contains("sixel"), "{screen}");
+        // tmux answers for itself, and a tmux built with Sixel says so
+        // whatever the terminal it is shown in: text cells unless asked.
+        assert!(screen.contains("blocks truecolor"), "{screen}");
         assert!(!screen.contains("kitty") && !screen.contains("iterm2"));
+        // What nitty asks a terminal is not taken by tmux for a title of the
+        // pane (tmux reads an APC sequence, Kitty's query, as one).
+        let title = String::from_utf8_lossy(&t.cmd(&["display-message", "-p", "-t", "t", "#{pane_title}"]).stdout).trim().to_string();
+        assert!(!title.contains("Gi="), "the pane is now called {title:?}");
         // Colours reach tmux's cells.
         let coloured = t.capture(true);
         assert!(coloured.contains("\x1b[") && (coloured.contains("38;2;") || coloured.contains("48;2;") || coloured.contains("48;5;")), "no colour");
@@ -101,6 +106,33 @@ fn inside_tmux() {
         let screen = t.until(10, "nitty exited with");
         assert!(screen.contains("nitty exited with 0") && !screen.contains("? help"), "{screen}");
         assert!(t.alive());
+        // Started from GNOME Terminal, tmux hands its $VTE_VERSION on, but it
+        // draws the cells itself: no octants unless asked for.
+        let window = |name: &str, options: &str| {
+            let command = format!("{} --colormap gray {options} '{}'; sleep 30", common::BIN, f.display());
+            // ("t:" is the session: "t" alone may be taken for a window, and its index for the one asked.)
+            let o = t.cmd(&["new-window", "-t", "t:", "-n", name, "-e", "COLORTERM=truecolor", "-e", "VTE_VERSION=8400", &command]);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            t.until(15, "? help")
+        };
+        let screen = window("vte", "");
+        assert!(screen.contains("blocks truecolor"), "{screen}");
+        t.cmd(&["send-keys", "-t", "t", "q"]);
+        // Sixel when asked for (and drawn by tmux, if it was built to).
+        let screen = window("sixel", "--protocol sixel");
+        assert!(screen.contains("sixel truecolor"), "{screen}");
+        t.cmd(&["send-keys", "-t", "t", "q"]);
+        // Asked for: nitty draws them and tmux shows them (required with
+        // NITTY_REQUIRE_TMUX_OCTANTS, for the versions known to: 3.4, 3.7b).
+        let screen = window("octants", "--protocol octants");
+        assert!(screen.contains("octants truecolor"), "{screen}");
+        let octants = screen.chars().filter(|c| ('\u{1CD00}'..='\u{1CDE5}').contains(c)).count();
+        if std::env::var_os("NITTY_REQUIRE_TMUX_OCTANTS").is_some() {
+            assert!(octants > 10, "{octants} octants in tmux:\n{screen}");
+        } else {
+            eprintln!("tmux shows {octants} octants");
+        }
+        t.cmd(&["send-keys", "-t", "t", "q"]);
         // The server goes before the folder of its files.
         drop(t);
         std::fs::remove_dir_all(&dir).ok();

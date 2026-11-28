@@ -110,6 +110,30 @@ fn label_colours_are_never_blended() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A thumbnail is made of the image alone: the label table a BIDS dataset
+/// keeps beside it is not read (GNOME makes thumbnails where the image is
+/// the only file, so the icon of a file is the same wherever it is made).
+#[test]
+fn the_files_beside_an_image_are_not_read() {
+    let dir = tmpdir("thumb-bids");
+    let f = image(&dir, "sub-01_dseg.nii.gz", [32, 32, 8], [1.0, 1.0, 1.0], |i, _, _| if i < 16 { 1 } else { 2 });
+    let made = |name: &str| {
+        let out = dir.join(name);
+        let o = thumbnail(&f, &out, &[]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::read(&out).unwrap()
+    };
+    let alone = made("alone.png");
+    std::fs::write(dir.join("sub-01_dseg.tsv"), "index\tname\tcolor\n1\tOne\t#ff0000\n2\tTwo\t#00ff00\n").unwrap();
+    std::fs::write(dir.join("sub-01_dseg.json"), "not JSON").unwrap();
+    assert!(made("beside.png") == alone, "the same thumbnail with a table beside the image");
+    // (The viewer does read it: the table's red is in what it shows.)
+    let mut vol = gnome_nifti_preview::volume::Volume::open(&f).unwrap();
+    vol.ensure_data().unwrap();
+    assert_eq!(gnome_nifti_preview::view::label_rows(&mut vol).unwrap().rows[0].rgb, [255, 0, 0]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn failures_and_limits() {
     let dir = tmpdir("thumb-fail");

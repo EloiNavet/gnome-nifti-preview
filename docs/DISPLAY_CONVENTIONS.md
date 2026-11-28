@@ -6,6 +6,27 @@ The affine is nibabel's "best affine": the sform if `sform_code > 0`, otherwise
 the qform if `qform_code > 0`. World coordinates are NIfTI's RAS+ (x towards the
 patient's Right, y Anterior, z Superior).
 
+A file may carry both transforms, and they may not agree. The sform is still
+the one shown, but other software may read the qform first (ITK-based tools
+for instance, depending on their version and settings), and the same file
+then looks different there: a classic source of left/right errors. A warning
+says so:
+
+* when the two give a voxel axis different anatomical directions (the
+  three-letter codes differ, or one transform is the mirror image of the
+  other), whatever spaces they are for: "qform LAS, sform RAS … swaps left
+  and right";
+* when both are for the same space (the same code: scanner, aligned,
+  Talairach, MNI, template) and the same axis is more than 2° apart in the
+  two, or their origins are more than 2 mm apart (two voxels of the image,
+  when its voxels are smaller than 1 mm). Rounding to the 32 bits of a
+  NIfTI-1 header moves them by hundredths of that;
+* when the qform cannot be read at all (a quaternion longer than 1, numbers
+  that are not finite).
+
+Two transforms for different spaces (the scanner's and a template's) that
+keep the same orientation are what the format intends, and are not mentioned.
+
 For the neurological and radiological modes, each stored voxel axis is matched
 to its nearest world axis (`nibabel.io_orientation`) and the slice is a
 permutation/flip of the stored grid (oblique images are resampled, see below):
@@ -30,7 +51,9 @@ different orientations (`reference/tests/test_orientation.py`).
   tilted CT gantry or an fMRI planned along the AC–PC line) are resampled in the
   neurological and radiological modes, so that they appear upright:
   * the views are cut from a grid aligned with the world axes that covers the
-    centres of the image's corner voxels, as fine as the smallest voxel size;
+    centres of the image's corner voxels, as fine as the smallest voxel size
+    (coarser only beyond 64 grid points for each voxel, or 16 times the
+    pixels of a stored slice: affines with a microscopic axis);
   * values are interpolated trilinearly (label colours: nearest voxel, so that
     labels are never mixed); points outside the image are black;
   * one scroll step moves by the thickness of the acquired slices
@@ -54,6 +77,10 @@ pull the lower bound to zero; then exactly non-zero values; then all values.
 Grey levels are `rint(255 · clip((v − low) / (high − low), 0, 1))`, intensities
 are smoothed (bilinear) when magnified (see Magnification below).
 
+* The metadata panel shows the histogram of the same sample: 64 classes from
+  its smallest to its largest finite value, heights on a logarithmic scale
+  (a background would flatten the rest), the window shown as a band (a line
+  of ▀ under the bars in nitty). It is shown for grey levels only.
 * NaN and ±Inf are black and counted in the metadata panel.
 * A constant volume is mid-grey (black if the constant is 0).
 * RGB images are shown in colour (interpolated per channel when resampled);
@@ -78,9 +105,27 @@ does not have, and every other segmentation, get a deterministic colour
 (golden-ratio hue up to 2^24, an integer bit mixer above that to preserve large
 identifiers, alternating saturation/brightness). A table of your own
 (FreeSurferColorLUT format, `label-lut` in the [settings](SETTINGS.md)) gives the
-colours and names of your atlas. 0 is black; a binary mask is white. Label images
+colours and names of your atlas. In a BIDS dataset, the table of a
+segmentation (`sub-01_dseg.tsv` beside `sub-01_dseg.nii.gz`, or the nearest
+one the folders above give it, such as fMRIPrep's `desc-aseg_dseg.tsv` at the
+root: its `index`, `name` and, when it has one, `color` columns) is used after
+what you ask for (a table of your own, FreeSurfer's or the generic colours by
+name). It is laid over what the image has without it: a label it leaves out,
+or gives no name or no colour, keeps FreeSurfer's in a segmentation that looks
+like a FreeSurfer parcellation, and its generic colour otherwise. Thumbnails
+do not read that table (GNOME makes them in a sandbox that holds the image
+alone). 0 is black; a binary mask is white. Label images
 are always magnified with nearest-neighbour filtering: colours are never blended.
 The **L** key switches between label colours and grayscale.
+
+A **maximum intensity projection** (Shift+M) shows at each pixel of a view the
+largest value along the view's axis, over every slice or over a slab at least
+80, 40, 20, 10 or 5 mm thick (`<` thinner, `>` thicker) centred on the
+cursor's slice. Its grey levels use the image's window, so it looks brighter
+than a slice; a label map shows the largest label along each ray (a mask: its
+whole extent). An RGB image shown in colour has none. Pointing at it reads
+the largest value of the ray under the pointer ("max 412"), that of the
+voxel where it is; a click puts the cursor on that voxel.
 
 Pointing at a label shows its number, its name when a table has it, and its
 volume: the number of voxels of the volume shown with that label times the voxel
@@ -157,6 +202,12 @@ shown is the volume number times the repetition time (`pixdim[4]`) for a 4D
 series. Moving away from volume 0 in a `.nii.gz` starts a background
 decompression of the whole stream; the slider says how far it got, and the
 volume appears as soon as its bytes are there.
+
+The volumes can be played one after the other, five a second, the first again
+after the last: P or the button beside the slider in the GNOME viewer, Space
+in nitty. The next volume is asked only once the one before is shown, so that
+a `.nii.gz` still being decompressed is played as fast as it is read, never
+skipped through. Choosing a volume (slider, keys, wheel) stops the playing.
 
 The window, the label detection and the range are those of the volume shown
 (a b=0 and a b=1000 volume of a diffusion series need different windows). Below

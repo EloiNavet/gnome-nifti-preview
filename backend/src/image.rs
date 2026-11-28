@@ -148,11 +148,8 @@ impl DataLayout {
     /// element of logical index 0 (reversed axes count from their end).
     pub fn strides(&self, shape: &[usize]) -> (Vec<i64>, i64) {
         let n = shape.len();
-        let axes: Vec<StorageAxis> = if self.axes.len() == n {
-            self.axes.clone()
-        } else {
-            (0..n).map(|rank| StorageAxis { rank, reversed: false }).collect()
-        };
+        let axes: Vec<StorageAxis> =
+            if self.axes.len() == n { self.axes.clone() } else { (0..n).map(|rank| StorageAxis { rank, reversed: false }).collect() };
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&a| axes[a].rank);
         let mut strides = vec![0i64; n];
@@ -400,10 +397,7 @@ pub fn data_file_in(dir: &std::path::Path, name: &str, format: &str) -> Result<(
 
 /// Error for content that no reader recognises.
 pub fn unrecognised() -> crate::error::PreviewError {
-    crate::error::PreviewError::new(
-        "invalid_image",
-        "Not a recognised image file (NIfTI, MGH/MGZ, MRtrix, NRRD, MetaImage or DICOM)",
-    )
+    crate::error::PreviewError::new("invalid_image", "Not a recognised image file (NIfTI, MGH/MGZ, MRtrix, NRRD, MetaImage or DICOM)")
 }
 
 /// Parse a NIfTI header from the probe (kept apart so that the NIfTI error

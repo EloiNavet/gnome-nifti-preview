@@ -17,8 +17,8 @@ use std::path::Path;
 use flate2::read::MultiGzDecoder;
 
 use crate::error::{bail, PreviewError, Result};
-use crate::header::{self, Extension};
 use crate::formats::{metaimage, mgh, mif, nrrd};
+use crate::header::{self, Extension};
 use crate::image::{self, Encoding, Format, ImageHeader};
 
 /// Largest accepted vox_offset (header + extensions). Real extensions are a
@@ -74,8 +74,7 @@ pub(crate) fn io_error(e: std::io::Error) -> PreviewError {
 /// process abort of an infallible allocation).
 pub fn zeroed(n: usize) -> Result<Vec<u8>> {
     let mut v = Vec::new();
-    v.try_reserve_exact(n)
-        .map_err(|_| PreviewError::new("too_large", "Not enough memory to load this volume."))?;
+    v.try_reserve_exact(n).map_err(|_| PreviewError::new("too_large", "Not enough memory to load this volume."))?;
     v.resize(n, 0);
     Ok(v)
 }
@@ -244,7 +243,9 @@ fn read_text(first: &[u8], mut dec: Option<&mut dyn Read>, file: &File, end: fn(
     while end(&text).is_none() && text.len() < limit {
         let want = chunk.len().min(limit - text.len());
         let got = match dec.as_mut() {
-            Some(d) => read_full(d, &mut chunk[..want]).map_err(|e| PreviewError::new("corrupt_data", format!("Header could not be read (gzip: {e})")))?,
+            Some(d) => {
+                read_full(d, &mut chunk[..want]).map_err(|e| PreviewError::new("corrupt_data", format!("Header could not be read (gzip: {e})")))?
+            }
             None => read_full(&mut At { file, pos: text.len() as u64 }, &mut chunk[..want]).map_err(io_error)?,
         };
         if got == 0 {
@@ -275,9 +276,10 @@ impl Stream {
             Encoding::GzipAt(at) => Stream { gzip_at: Some(at), offset: h.layout.offset, network: false },
             Encoding::Stream if h.layout.from_end => {
                 let total = h.total_bytes().ok_or_else(|| PreviewError::new("too_large", "Image dimensions overflow"))?;
-                let offset = file_size.checked_sub(total).filter(|&o| o >= h.layout.offset).ok_or_else(|| {
-                    PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated.")
-                })?;
+                let offset = file_size
+                    .checked_sub(total)
+                    .filter(|&o| o >= h.layout.offset)
+                    .ok_or_else(|| PreviewError::new("corrupt_data", "Image data could not be read; the file is truncated."))?;
                 Stream { gzip_at: None, offset, network: false }
             }
             Encoding::Stream => Stream { gzip_at: compressed.then_some(0), offset: h.layout.offset, network: false },
@@ -369,17 +371,13 @@ pub fn too_large(what: &str, bytes: u64, max_bytes: u64) -> PreviewError {
 /// Load the bytes of the first 3D volume. Returns the storage and the offset of
 /// the volume inside it.
 pub fn load_volume0(file: &File, h: &ImageHeader, stream: Stream, file_size: u64, max_bytes: u64) -> Result<(Storage, usize)> {
-    let vol = h
-        .volume_bytes()
-        .ok_or_else(|| PreviewError::new("too_large", "Image dimensions overflow"))?;
+    let vol = h.volume_bytes().ok_or_else(|| PreviewError::new("too_large", "Image dimensions overflow"))?;
     load_prefix(file, h, stream, file_size, max_bytes, vol, "voxel data")
 }
 
 /// Load all the data (spectroscopy: every FID of every voxel).
 pub fn load_all(file: &File, h: &ImageHeader, stream: Stream, file_size: u64, max_bytes: u64) -> Result<(Storage, usize)> {
-    let all = h
-        .total_bytes()
-        .ok_or_else(|| PreviewError::new("too_large", "Image dimensions overflow"))?;
+    let all = h.total_bytes().ok_or_else(|| PreviewError::new("too_large", "Image dimensions overflow"))?;
     load_prefix(file, h, stream, file_size, max_bytes, all, "spectroscopy data")
 }
 
@@ -407,12 +405,7 @@ fn load_prefix(file: &File, h: &ImageHeader, stream: Stream, file_size: u64, max
 
     if !compressed {
         if file_size < needed {
-            bail!(
-                "corrupt_data",
-                "Image data could not be read; the file is truncated ({} bytes, {} needed).",
-                file_size,
-                needed
-            );
+            bail!("corrupt_data", "Image data could not be read; the file is truncated ({} bytes, {} needed).", file_size, needed);
         }
         // Over the network a mapping could kill the backend (SIGBUS) when
         // the connection drops: the data are read, in blocks.
@@ -454,10 +447,7 @@ fn load_prefix(file: &File, h: &ImageHeader, stream: Stream, file_size: u64, max
 }
 
 pub(crate) fn corrupt(e: std::io::Error) -> PreviewError {
-    PreviewError::new(
-        "corrupt_data",
-        format!("Image data could not be read; the file may be truncated or corrupted ({e})."),
-    )
+    PreviewError::new("corrupt_data", format!("Image data could not be read; the file may be truncated or corrupted ({e})."))
 }
 
 #[cfg(feature = "libdeflate")]

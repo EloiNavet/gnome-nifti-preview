@@ -51,7 +51,8 @@ pub struct Cell {
     pub style: Style,
 }
 
-pub const BLANK: Cell = Cell { glyph: Glyph::Char(' '), style: Style { fg: Color::Default, bg: Color::Default, bold: false, dim: false, reverse: false } };
+pub const BLANK: Cell =
+    Cell { glyph: Glyph::Char(' '), style: Style { fg: Color::Default, bg: Color::Default, bold: false, dim: false, reverse: false } };
 
 /// A rectangle of cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

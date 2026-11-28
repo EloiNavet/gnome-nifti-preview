@@ -8,7 +8,8 @@
 #![no_main]
 
 use gnome_nifti_preview::orientation::voxel_to_world;
-use gnome_nifti_preview::render::render_slice;
+use gnome_nifti_preview::render::{render_projection, render_slice};
+use gnome_nifti_preview::view;
 use gnome_nifti_preview::volume::Volume;
 use libfuzzer_sys::fuzz_target;
 
@@ -53,6 +54,13 @@ fuzz_target!(|data: &[u8]| {
         for plan in plans.iter() {
             for cmap in ["auto", "gray", "labels", "rgb"] {
                 let _ = render_slice(&mut v, plan, plan.n_slices / 2, cmap, &mut scratch);
+            }
+            // Maximum projections, of the whole image and of a slab, and
+            // the voxel of a ray where the maximum is.
+            for slab in [None, Some(3.0)] {
+                let slices = view::projected_slices(&v, plan, plan.n_slices / 2, slab);
+                let _ = render_projection(&mut v, plan, slices.clone(), "auto", &mut scratch);
+                let _ = view::ray_max(&mut v, plan, plan.grid.center(), slices);
             }
         }
         // Values and cursor moves on the display grid (resampled or not).

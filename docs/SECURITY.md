@@ -22,7 +22,9 @@ replies and RGB pixels from it.
   MB of header extensions is read.
 - A slice has at most 16 megapixels (4096 × 4096), no side above 16384. Larger
   images show their metadata only. Slices resampled from an oblique image have
-  at most 16 times the pixels of the stored ones.
+  at most 16 times the pixels of the stored ones, and their grid at most 64
+  points for each voxel (at least 128³): a few voxels with a degenerate affine
+  cannot make a maximum projection read hundreds of millions of points.
 - Every buffer sized from the header is checked against these limits before it
   is allocated, and allocations sized by the image are fallible: if memory runs
   out, the result is an error, not a crash.
@@ -41,6 +43,27 @@ replies and RGB pixels from it.
   among them is followed only to a file in the header's folder: the file actually
   opened is checked (`/proc/self/fd`). The images a DICOMDIR lists stay in its
   folder the same way, checked when the DICOMDIR is read.
+- Beside a NIfTI image, two files of the same name are read when they are
+  there (a BIDS dataset): a `.json` of at most 1 MiB and, for a `_dseg` image,
+  a `.tsv` of at most 4 MiB, with the checks of the image (a regular file,
+  opened without blocking). Of the JSON, a fixed list of fields is shown
+  (numbers, and text cleaned and cut at 64 characters), of the table the names
+  (cleaned and cut the same way) and colours of at most 65 536 labels;
+  nesting is bounded by the parser. A file that cannot be used is left aside
+  and said. Symbolic links are followed (git-annex and DataLad datasets are
+  made of them).
+- Other folders are read for this only inside a BIDS dataset: when the
+  image's folder or one of the five above it holds a
+  `dataset_description.json`, the names of the folders from that root down to
+  the image's are listed (at most 100 000 names each; a larger folder is left
+  aside and said) for the `.json` and `.tsv` files BIDS gives the image
+  (its suffix, no entity its name has not), and at most the 16 nearest JSON
+  files are read, with the same bounds. Nothing above the root is listed or
+  read, and without such a root, or on a network file system, no folder is
+  listed.
+- Thumbnails read none of these files: the thumbnail of an image is the
+  same wherever it is made (GNOME makes them in a sandbox that holds the image
+  alone).
 - Files on network file systems are never memory-mapped (a dropped connection
   would end the backend with SIGBUS); they are read in blocks, in the
   background, and a load given up (another file, closing) stops reading.
@@ -50,8 +73,10 @@ replies and RGB pixels from it.
   a DICOMDIR names files below its own folder only (never `..`). Parsing is
   bounded (nesting depth, element count, value sizes, fragments) and stops at
   the pixel data. JPEG, JPEG-LS and RLE are decoded by Rust code written for
-  this project; JPEG 2000 by OpenJPEG (C), inside the same sandbox, after the
-  image size of the codestream was checked. NRRD's bzip2, ascii and hex data
+  this project; JPEG 2000 by OpenJPEG (C), inside the same sandbox. A
+  compressed frame whose own header gives another size than the DICOM
+  header's is refused from that header, before anything is decoded (a few
+  hundred bytes may declare hundreds of millions of pixels). NRRD's bzip2, ascii and hex data
   are decoded by Rust code written for this project too, never beyond the size
   the header declares. Decoders are fuzzed in CI.
 
@@ -78,7 +103,17 @@ protocol reports it.
   Landlock read-only) once it has opened the terminal and asked what it can
   show, before it reads any image. The terminal's descriptor, opened before,
   keeps its ioctls; signals come through a pipe, not a socket. It writes no
-  file: output goes to the terminal or standard output only.
+  file: output goes to the terminal or standard output only, but for the
+  one picture file `--png FILE` names. That file is made (or emptied) before
+  the sandbox is applied and before any image is read, with mode 0644; once
+  the sandbox is on, nitty can make, rename or remove no file, so a hostile
+  image cannot choose what is written where. The picture is at most 120
+  megapixels.
+- Its memory cap counts each image it reads at once: the image shown, an
+  overlay (`--overlay`) and the second file of `--compare`, each up to the
+  image limit, and a cache of slices for each image shown. (Before 0.3.0
+  an overlay was not counted: a large image under a large overlay could
+  exhaust the cap.)
 - Every character it writes passes one filter that drops C0 and C1 control
   characters, DEL and bidirectional overrides: a file name, a header field
   (`descrip`, DICOM tags, NRRD fields), a label name of a user table or a

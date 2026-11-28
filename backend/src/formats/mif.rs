@@ -96,7 +96,10 @@ pub fn parse(text: &[u8], dir: &Path) -> Result<ImageHeader> {
         }
     }
     let dim = dim.ok_or_else(|| invalid("no dim"))?;
-    let shape: Vec<usize> = dim.split(',').map(|x| x.trim().parse::<usize>().ok().filter(|&n| n > 0)).collect::<Option<_>>()
+    let shape: Vec<usize> = dim
+        .split(',')
+        .map(|x| x.trim().parse::<usize>().ok().filter(|&n| n > 0))
+        .collect::<Option<_>>()
         .ok_or_else(|| invalid(format_args!("dim: {dim}")))?;
     if !(2..=MAX_DIMS).contains(&shape.len()) {
         return Err(invalid(format_args!("{} dimensions", shape.len())));
@@ -179,7 +182,13 @@ pub fn parse(text: &[u8], dir: &Path) -> Result<ImageHeader> {
     let known = transform.len() == 3 && transform.iter().all(|r| r.len() == 4 && r.iter().all(|v| v.is_finite()));
     for r in 0..3 {
         for (c, z) in zooms.iter().enumerate().take(3) {
-            let rot = if known { transform[r][c] } else if r == c { 1.0 } else { 0.0 };
+            let rot = if known {
+                transform[r][c]
+            } else if r == c {
+                1.0
+            } else {
+                0.0
+            };
             affine[r][c] = rot * z;
         }
         affine[r][3] = if known { transform[r][3] } else { 0.0 };
@@ -203,7 +212,10 @@ pub fn parse(text: &[u8], dir: &Path) -> Result<ImageHeader> {
     }
     if let Some(f) = detached.first() {
         let name = f.path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-        fields.push(("Data file".to_string(), if detached.len() == 1 { crate::header::clean_text(&name) } else { format!("{} files", detached.len()) }));
+        fields.push((
+            "Data file".to_string(),
+            if detached.len() == 1 { crate::header::clean_text(&name) } else { format!("{} files", detached.len()) },
+        ));
     }
     let mut layout = DataLayout::canonical(offset);
     layout.axes = axes;

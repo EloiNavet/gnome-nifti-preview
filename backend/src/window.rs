@@ -71,9 +71,7 @@ pub fn compute_with(sample: &[f32], low_pct: f64, high_pct: f64) -> crate::error
     // Selection on f32 gives the same order statistics as numpy's float64 copy;
     // interpolation is done in f64.
     let mut source: Vec<f32> = Vec::new();
-    source
-        .try_reserve_exact(sample.len())
-        .map_err(|_| crate::error::PreviewError::new("too_large", "Not enough memory to preview this image."))?;
+    source.try_reserve_exact(sample.len()).map_err(|_| crate::error::PreviewError::new("too_large", "Not enough memory to preview this image."))?;
     source.extend(sample.iter().copied().filter(|&v| keep(v)));
     let [low, high] = percentiles(&mut source, [low_pct, high_pct]);
     let (mut low, mut high) = (low, high);
@@ -155,14 +153,10 @@ pub const PALETTES: [&str; 4] = ["gray", "hot", "inferno", "viridis"];
 
 /// Reference colours of matplotlib's `inferno` and `viridis` (CC0) at 0, 1/8,
 /// ..., 1; the 256 levels are interpolated linearly between them.
-const INFERNO: [[u8; 3]; 9] = [
-    [0, 0, 4], [40, 11, 84], [101, 21, 110], [159, 42, 99], [212, 72, 66],
-    [245, 125, 21], [250, 193, 39], [245, 233, 125], [252, 255, 164],
-];
-const VIRIDIS: [[u8; 3]; 9] = [
-    [68, 1, 84], [71, 45, 123], [59, 82, 139], [44, 114, 142], [33, 145, 140],
-    [40, 174, 128], [94, 201, 98], [173, 220, 48], [253, 231, 37],
-];
+const INFERNO: [[u8; 3]; 9] =
+    [[0, 0, 4], [40, 11, 84], [101, 21, 110], [159, 42, 99], [212, 72, 66], [245, 125, 21], [250, 193, 39], [245, 233, 125], [252, 255, 164]];
+const VIRIDIS: [[u8; 3]; 9] =
+    [[68, 1, 84], [71, 45, 123], [59, 82, 139], [44, 114, 142], [33, 145, 140], [40, 174, 128], [94, 201, 98], [173, 220, 48], [253, 231, 37]];
 
 /// The 256 colours of a palette (grey for an unknown name).
 pub fn palette_colours(name: &str) -> [[u8; 3]; 256] {
@@ -210,8 +204,7 @@ pub fn apply(values: &[f32], w: &Window, out: &mut Vec<u8>) -> crate::error::Res
 /// Non-finite voxels stay black.
 pub fn apply_with(values: &[f32], w: &Window, inverted: bool, out: &mut Vec<u8>) -> crate::error::Result<()> {
     out.clear();
-    out.try_reserve_exact(values.len() * 3)
-        .map_err(|_| crate::error::PreviewError::new("too_large", "Not enough memory to preview this image."))?;
+    out.try_reserve_exact(values.len() * 3).map_err(|_| crate::error::PreviewError::new("too_large", "Not enough memory to preview this image."))?;
     match w.status {
         Status::Constant => {
             let g = if w.low != 0.0 { 128 } else { 0 };
@@ -226,11 +219,8 @@ pub fn apply_with(values: &[f32], w: &Window, inverted: bool, out: &mut Vec<u8>)
             let span = (w.high - w.low) as f32;
             for &v in values {
                 let p = if v.is_finite() {
-                    let unit = if span.is_finite() && span > 0.0 {
-                        (v - low) / span
-                    } else {
-                        ((v as f64 - w.low) / (w.high - w.low)) as f32
-                    }.clamp(0.0, 1.0);
+                    let unit = if span.is_finite() && span > 0.0 { (v - low) / span } else { ((v as f64 - w.low) / (w.high - w.low)) as f32 }
+                        .clamp(0.0, 1.0);
                     let unit = if inverted { 1.0 - unit } else { unit };
                     rint(unit * 255.0) as u8
                 } else {

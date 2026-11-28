@@ -95,6 +95,51 @@ def _corpus(d):
     save("marker_aniso.nii.gz", marker, synthetic.ras_affine(marker.shape, (0.7, 1.3, 3.0)), dtype=np.int16)
     save("marker_scaled.nii.gz", marker, maff, dtype=np.int16, slope=0.5, inter=10.0)
 
+    # A qform and a sform that do not agree: orientation (a flip, a half
+    # turn, a quarter turn), axes and origins within one space, two spaces,
+    # small voxels, metres, a qform that cannot be read.
+    def save_two(name, qform, sform, codes=(1, 1), units="mm"):
+        img = nib.Nifti1Image(marker.astype(np.int16), sform)
+        img.set_qform(qform, code=codes[0])
+        img.set_sform(sform, code=codes[1])
+        img.header.set_xyzt_units(units, "sec")
+        files[name] = os.path.join(d, name)
+        nib.save(img, files[name])
+
+    def moved(affine, by):
+        out = np.array(affine, dtype=float)
+        out[:3, 3] += by
+        return out
+
+    flip = np.diag([-1.0, 1.0, 1.0, 1.0])
+    save_two("two_same.nii.gz", maff, maff)
+    save_two("two_flipped.nii.gz", flip @ maff, maff)
+    save_two("two_flipped_spaces.nii.gz", flip @ maff, maff, codes=(1, 4))
+    save_two("two_sform_flipped.nii.gz", maff, flip @ maff, codes=(2, 2))
+    save_two("two_half_turn.nii.gz", np.diag([-1.0, -1.0, 1.0, 1.0]) @ maff, maff)
+    save_two("two_quarter_turn.nii.gz", synthetic.rotate_affine(maff, 90.0), maff)
+    save_two("two_turned.nii.gz", synthetic.rotate_affine(maff, 10.0), maff)
+    save_two("two_turned_little.nii.gz", synthetic.rotate_affine(maff, 1.2), maff)
+    save_two("two_moved.nii.gz", moved(maff, [3.0, 4.0, 0.0]), maff, codes=(2, 2))
+    save_two("two_moved_little.nii.gz", moved(maff, [0.5, -1.0, 0.25]), maff)
+    save_two("two_turned_and_moved.nii.gz", moved(synthetic.rotate_affine(maff, 14.0, axis=0), [0.0, 0.0, -152.25]), maff, codes=(4, 4))
+    save_two("two_spaces.nii.gz", moved(synthetic.rotate_affine(maff, 12.0), [90.0, -126.0, 72.0]), maff, codes=(1, 4))
+    small = np.diag([0.1, 0.1, 0.1, 1.0])
+    save_two("two_small_voxels.nii.gz", moved(small, [0.0, 0.5, 0.0]), small)
+    save_two("two_small_voxels_near.nii.gz", moved(small, [0.0, 0.15, 0.0]), small)
+    large = np.diag([3.0, 3.0, 3.0, 1.0])
+    save_two("two_large_voxels.nii.gz", moved(large, [0.0, 0.0, 2.5]), large)
+    metres = np.diag([0.001, 0.001, 0.001, 1.0])
+    save_two("two_metres.nii.gz", moved(metres, [0.005, 0.0, 0.0]), metres, units="meter")
+    # (The quaternion of an uncompressed NIfTI-1 header, made longer than 1.)
+    # (and one that is not a number, then an origin that is not).
+    for name, at, values in [("two_invalid_qform.nii", 256, [0.9, 0.9, 0.9]), ("two_nan_qform.nii", 256, [np.nan, 0.0, 0.0]),
+                             ("two_nan_qoffset.nii", 268, [0.0, np.inf, 0.0])]:
+        save_two(name, maff, maff)
+        with open(files[name], "r+b") as fh:
+            fh.seek(at)
+            fh.write(np.array(values, "<f4").tobytes())
+
     rng = np.random.default_rng(42)
     for i in range(12):
         # random rotation (well away from 45° ties), zooms and a little shear
@@ -347,6 +392,8 @@ def _check_file(rust, path):
                     o_s = rust.request(op="slice", view=view, index=index)
                     assert o_s["ok"], o_s
                     _compare_pixels(r_s, o_s, f"{os.path.basename(path)} {mode}/{colormap} {view}[{index}]")
+            if colormap == "auto":
+                _check_projections(ref, rust, r_d, f"{os.path.basename(path)} {mode}")
         for ijk in [cursor, [0, 0, 0], [n - 1 for n in r_d["grid"]["shape"]], [n // 3 for n in r_d["grid"]["shape"]]]:
             r_v = ref.request(op="value", ijk=ijk)
             o_v = rust.request(op="value", ijk=ijk)
@@ -355,6 +402,29 @@ def _check_file(rust, path):
     n_volumes = r_open["header"]["n_volumes"]
     if n_volumes > 1 and not r_open["header"]["mrs"]:
         _check_volumes(ref, rust, r_open, n_volumes, cursor)
+
+
+def _check_projections(ref, rust, r_d, tag):
+    """Maximum projections of each view (the whole image, a slab of 5 mm)
+    and the value they show at the cursor: the same pixels, slices and
+    voxel; a colour image refused by both."""
+    for view, plan in r_d["plans"].items():
+        for index, slab in [(plan["n_slices"] // 2, None), (plan["n_slices"] // 3, 5.0)]:
+            req = {"op": "slice", "view": view, "index": index, "projection": "max"} | ({"slab": slab} if slab else {})
+            r_s = ref.request(**req)
+            o_s = rust.request(**req)
+            assert r_s["ok"] == o_s["ok"], (tag, req, r_s.get("error"), o_s.get("error"))
+            if not r_s["ok"]:
+                assert r_s["error"]["code"] == o_s["error"]["code"], (tag, req)
+                continue
+            _close({k: r_s[k] for k in ("view", "index", "projection", "slab", "slices")}, o_s, f"{tag} projection {view}[{index}] {slab}")
+            _compare_pixels(r_s, o_s, f"{tag} projection {view}[{index}] {slab}")
+        for slab in [None, 5.0]:
+            req = {"op": "value", "ijk": r_d["cursor"], "projection": "max", "view": view} | ({"slab": slab} if slab else {})
+            r_v = ref.request(**req)
+            o_v = rust.request(**req)
+            assert r_v["ok"] == o_v["ok"], (tag, req)
+            _close({k: v for k, v in r_v.items() if k != "id"}, o_v, f"{tag} projected value {view} {slab}")
 
 
 def _poll(rust, done, **req):
@@ -487,6 +557,12 @@ def test_protocol_errors_match(corpus):
         {"op": "value", "ijk": [999, 0, 0]},
         {"op": "set_display", "mode": "upside-down"},
         {"op": "set_display", "colormap": "rainbow"},
+        {"op": "slice", "view": "axial", "index": 0, "projection": "min"},
+        {"op": "slice", "view": "axial", "index": 0, "projection": "max", "slab": 0},
+        {"op": "slice", "view": "axial", "index": 0, "projection": "max", "slab": "thick"},
+        {"op": "slice", "view": "axial", "index": 0, "slab": 5},
+        {"op": "value", "ijk": [1, 2, 3], "projection": "max"},
+        {"op": "value", "ijk": [1, 2, 3], "projection": "max", "view": "axial", "slab": -1},
     ]:
         r = ref.request(**req)
         o = rust.request(**req)

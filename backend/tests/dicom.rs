@@ -170,7 +170,12 @@ fn encode(els: &[El], explicit: bool, big: bool, out: &mut Vec<u8>) {
 /// A Part 10 file.
 fn file(ts: Ts, els: &[El]) -> Vec<u8> {
     let mut meta = Vec::new();
-    encode(&[El { tag: t(2, 1), vr: *b"OB", v: V::Raw(vec![0, 1]) }, ui(t(2, 2), "1.2.840.10008.5.1.4.1.1.4"), ui(t(2, 0x10), ts.uid())], true, false, &mut meta);
+    encode(
+        &[El { tag: t(2, 1), vr: *b"OB", v: V::Raw(vec![0, 1]) }, ui(t(2, 2), "1.2.840.10008.5.1.4.1.1.4"), ui(t(2, 0x10), ts.uid())],
+        true,
+        false,
+        &mut meta,
+    );
     let mut out = vec![0u8; 128];
     out.extend_from_slice(b"DICM");
     let mut group = Vec::new();
@@ -305,10 +310,24 @@ fn jpeg_lossless(width: usize, height: usize, samples: &[u16]) -> Vec<u8> {
     let px = |x: usize, y: usize| samples[y * width + x] as i32;
     for y in 0..height {
         for x in 0..width {
-            let pred = if x == 0 && y == 0 { 1 << 15 } else if y == 0 { px(x - 1, y) } else if x == 0 { px(x, y - 1) } else { px(x - 1, y) };
+            let pred = if x == 0 && y == 0 {
+                1 << 15
+            } else if y == 0 {
+                px(x - 1, y)
+            } else if x == 0 {
+                px(x, y - 1)
+            } else {
+                px(x - 1, y)
+            };
             let d = (px(x, y) - pred).rem_euclid(65536);
             let d = if d >= 32768 { d - 65536 } else { d };
-            let cat = if d == -32768 { 16 } else if d == 0 { 0 } else { 32 - d.unsigned_abs().leading_zeros() };
+            let cat = if d == -32768 {
+                16
+            } else if d == 0 {
+                0
+            } else {
+                32 - d.unsigned_abs().leading_zeros()
+            };
             for k in (0..5).rev() {
                 bits.push((cat >> k) & 1 == 1);
             }
@@ -723,11 +742,8 @@ fn colour_palette_monochrome1_and_bits() {
 
 /// A DICOMDIR (records in order, no offsets) for files below `root`.
 fn dicomdir(root: &Path, records: Vec<Vec<El>>) -> PathBuf {
-    let mut meta_els = vec![
-        El { tag: t(2, 1), vr: *b"OB", v: V::Raw(vec![0, 1]) },
-        ui(t(2, 2), "1.2.840.10008.1.3.10"),
-        ui(t(2, 0x10), Ts::ExplicitLe.uid()),
-    ];
+    let mut meta_els =
+        vec![El { tag: t(2, 1), vr: *b"OB", v: V::Raw(vec![0, 1]) }, ui(t(2, 2), "1.2.840.10008.1.3.10"), ui(t(2, 0x10), Ts::ExplicitLe.uid())];
     let mut meta = Vec::new();
     encode(&meta_els, true, false, &mut meta);
     meta_els.insert(0, ul(t(2, 0), &[meta.len() as u32]));
@@ -890,6 +906,22 @@ fn codec_streams_in_dicom() {
     }
 }
 
+/// A frame whose own header gives a size other than the DICOM header's is
+/// refused from its header, before anything is decoded: found by fuzzing,
+/// 673 bytes of JPEG that declare 4104 × 16648 pixels took 1.8 s and 760 MB
+/// (release) to decode, for a refusal after.
+#[test]
+fn frames_larger_than_the_image_are_not_decoded() {
+    let dir = tmpdir("dicom-oversized");
+    let f = write(
+        &dir,
+        "oversized.dcm",
+        &encapsulated_file("1.2.840.10008.1.2.4.50", 9, 7, 8, 3, "YBR_FULL_422", include_bytes!("../src/formats/dicom/testdata/oversized_frame.jpg")),
+    );
+    let e = within(1, "an oversized frame", move || open(&f, false).and_then(|mut v| v.value_at([1, 1, 0])).unwrap_err());
+    assert!(e.code == "corrupt_data" && e.message.contains("4104 × 16648, the header says 7 × 9"), "{e}");
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -1047,15 +1079,29 @@ fn files_without_image_are_described() {
         is(t(0x20, 0x11), 7),
         s(t(0x40, 0xA040), b"CS", "CONTAINER"),
         sq(t(0x40, 0xA043), vec![code("Radiology report")]),
-        sq(t(0x40, 0xA730), vec![
-            item("TEXT", "Finding", vec![s(t(0x40, 0xA160), b"UT", "No mass.\nNormal ventricles.")]),
-            item("PNAME", "Observer", vec![s(t(0x40, 0xA123), b"PN", "Smith^John")]),
-            item("NUM", "Diameter", vec![sq(t(0x40, 0xA300), vec![vec![
-                sq(t(0x40, 0x08EA), vec![vec![s(t(8, 0x100), b"SH", "mm"), s(t(8, 0x104), b"LO", "millimeter")]]),
-                ds(t(0x40, 0xA30A), &[12.5]),
-            ]])]),
-            item("CONTAINER", "Impression", vec![sq(t(0x40, 0xA730), vec![item("CODE", "Severity", vec![sq(t(0x40, 0xA168), vec![code("Mild")])])])]),
-        ]),
+        sq(
+            t(0x40, 0xA730),
+            vec![
+                item("TEXT", "Finding", vec![s(t(0x40, 0xA160), b"UT", "No mass.\nNormal ventricles.")]),
+                item("PNAME", "Observer", vec![s(t(0x40, 0xA123), b"PN", "Smith^John")]),
+                item(
+                    "NUM",
+                    "Diameter",
+                    vec![sq(
+                        t(0x40, 0xA300),
+                        vec![vec![
+                            sq(t(0x40, 0x08EA), vec![vec![s(t(8, 0x100), b"SH", "mm"), s(t(8, 0x104), b"LO", "millimeter")]]),
+                            ds(t(0x40, 0xA30A), &[12.5]),
+                        ]],
+                    )],
+                ),
+                item(
+                    "CONTAINER",
+                    "Impression",
+                    vec![sq(t(0x40, 0xA730), vec![item("CODE", "Severity", vec![sq(t(0x40, 0xA168), vec![code("Mild")])])])],
+                ),
+            ],
+        ),
     ];
     let structures = vec![
         ui(t(8, 0x16), "1.2.840.10008.5.1.4.1.1.481.3"),
@@ -1066,17 +1112,31 @@ fn files_without_image_are_described() {
     let ecg = vec![
         ui(t(8, 0x16), "1.2.840.10008.5.1.4.1.1.9.1.1"),
         s(t(8, 0x60), b"CS", "ECG"),
-        sq(t(0x5400, 0x100), vec![vec![
-            us(t(0x3A, 0x05), &[2]),
-            ul(t(0x3A, 0x10), &[5000]),
-            ds(t(0x3A, 0x1A), &[500.0]),
-            s(t(0x3A, 0x20), b"SH", "RHYTHM"),
-            sq(t(0x3A, 0x200), ["Lead I", "Lead II"].iter().map(|l| vec![sq(t(0x3A, 0x208), vec![code(l)])]).collect()),
-        ]]),
+        sq(
+            t(0x5400, 0x100),
+            vec![vec![
+                us(t(0x3A, 0x05), &[2]),
+                ul(t(0x3A, 0x10), &[5000]),
+                ds(t(0x3A, 0x1A), &[500.0]),
+                s(t(0x3A, 0x20), b"SH", "RHYTHM"),
+                sq(t(0x3A, 0x200), ["Lead I", "Lead II"].iter().map(|l| vec![sq(t(0x3A, 0x208), vec![code(l)])]).collect()),
+            ]],
+        ),
     ];
     for ts in [Ts::ImplicitLe, Ts::ExplicitLe] {
         for (name, els, expected) in [
-            ("report", &report, vec!["Basic text report", "Radiology report", "Finding: No mass. / Normal ventricles.", "Diameter: 12.5 mm", "    Severity: Mild", "7 · Reports"]),
+            (
+                "report",
+                &report,
+                vec![
+                    "Basic text report",
+                    "Radiology report",
+                    "Finding: No mass. / Normal ventricles.",
+                    "Diameter: 12.5 mm",
+                    "    Severity: Mild",
+                    "7 · Reports",
+                ],
+            ),
             ("structures", &structures, vec!["Radiotherapy structure set", "Structures · 3", "Plan A", "ROI 3"]),
             ("ecg", &ecg, vec!["12-lead ECG waveform", "2 channels, 5000 samples at 500 Hz (10 s)", "Lead I, Lead II"]),
         ] {
@@ -1097,7 +1157,10 @@ fn files_without_image_are_described() {
 fn windows_of_float_data_and_linear_exact() {
     let dir = tmpdir("dicom-window");
     // Float pixel data (a parametric map): centre 0.5 and width 1 is 0 to 1.
-    let mut els: Vec<El> = header(&Slice::new(0, 0)).into_iter().filter(|e| ![t(0x28, 0x100), t(0x28, 0x101), t(0x28, 0x102), t(0x28, 0x103), t(0x28, 0x1050), t(0x28, 0x1051)].contains(&e.tag)).collect();
+    let mut els: Vec<El> = header(&Slice::new(0, 0))
+        .into_iter()
+        .filter(|e| ![t(0x28, 0x100), t(0x28, 0x101), t(0x28, 0x102), t(0x28, 0x103), t(0x28, 0x1050), t(0x28, 0x1051)].contains(&e.tag))
+        .collect();
     els.push(us(t(0x28, 0x100), &[32]));
     els.push(ds(t(0x28, 0x1050), &[0.5]));
     els.push(ds(t(0x28, 0x1051), &[1.0]));

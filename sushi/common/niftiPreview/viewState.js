@@ -21,6 +21,8 @@ var VOLUME_POLL_MS = 100;
 var NETWORK_DELAY_MS = 200;
 var LOAD_POLL_MS = 200;
 var TIMECOURSE_POLL_MS = 250;
+/** Volumes a second when they are played. */
+var PLAY_PER_SECOND = 5;
 
 /** Grid indices under image pixel (col, row) of a view (inverse of the backend's extraction). */
 function screenToVoxel(plan, col, row, cursor) {
@@ -35,6 +37,30 @@ function voxelToScreen(plan, ijk) {
     const h = ijk[plan.h_axis];
     const v = ijk[plan.v_axis];
     return [plan.h_flip ? plan.width - 1 - h : h, plan.v_flip ? plan.height - 1 - v : v];
+}
+
+/** The thicknesses of slab a maximum projection goes through, thinnest last (null: the whole image). */
+var SLABS_MM = [null, 80, 40, 20, 10, 5];
+
+/** The views are enlarged by at most this many steps of √2 (32 times)... */
+var ZOOM_STEPS = 10;
+/** ... and keep this many voxels along the longest side of the image. */
+var ZOOM_VOXELS = 8;
+
+/**
+ * Screen geometry [ox, oy, sx, sy] of a slice enlarged `factor` times in a
+ * w × h area, from its geometry when not zoomed (`base`): the point
+ * (col, row) of the image (fractions of pixels) is in the middle of the
+ * area, or as near to it as the edges of the image allow (no empty space
+ * is shown beside an image that can fill it).
+ */
+function zoomGeometry(base, plan, w, h, factor, col, row) {
+    const sx = base[2] * factor, sy = base[3] * factor;
+    const place = (size, n, s, c) => {
+        const extent = n * s;
+        return extent <= size ? (size - extent) / 2 : Math.min(0, Math.max(size - extent, size / 2 - c * s));
+    };
+    return [place(w, plan.width, sx, col), place(h, plan.height, sy, row), sx, sy];
 }
 
 function voxelToWorld(affine, ijk) {
@@ -62,6 +88,12 @@ var ViewState = class ViewState {
         this.effectiveColormap = 'gray';
         this.colormaps = []; //  colormaps worth offering, the default first
         this.cursor = [0, 0, 0];
+        // Zoom, common to the three views: steps of √2, and the point of the
+        // grid (fractions of voxels) shown in the middle of each.
+        this.zoomSteps = 0;
+        this.zoomCenter = null;
+        // A maximum projection in each view: null, or {slab: null (the whole image) or mm}.
+        this.projection = null;
         this.hoverView = null; // view under the pointer
         this.hoverIjk = null; //  grid point under the pointer
         this.reading = null; //   {ijk, voxel, value, rgb, labelVolume (mm³), world} of the last answered hover
@@ -83,6 +115,9 @@ var ViewState = class ViewState {
         this._volumeInFlight = false;
         this._volumeDirty = false;
         this._volumeTimer = 0;
+        // 4D: the volumes played one after the other (play()).
+        this.playing = false;
+        this._playTimer = 0;
         // 4D: values of the voxel under the pointer (else the cursor) in every volume.
         this.timecourse = null; // {voxel, values, complete, progress, repetition_time, time_units}
         this._timecourseInFlight = false;
@@ -138,6 +173,7 @@ var ViewState = class ViewState {
     }
 
     async _begin(opened, colormap, loadOptions) {
+        this.play(false);
         if (colormap !== 'auto')
             this._client.setDisplay({colormap}).catch(() => {});
         // Over a network file system nothing is read before the client asks.
@@ -150,6 +186,9 @@ var ViewState = class ViewState {
         this.plans = info.plans;
         this.mode = info.mode;
         this.cursor = info.cursor;
+        this.zoomSteps = 0;
+        this.zoomCenter = null;
+        this.projection = null;
         this._openedCursor = info.cursor.slice();
         this._emit('onHeader', this);
         const network = !!this.header.storage?.network;
@@ -283,6 +322,134 @@ var ViewState = class ViewState {
     }
 
     /**
+     * A maximum intensity projection in each view, of the whole image
+     * (`{slab: null}`) or of a slab so many mm thick about the cursor; null:
+     * the slices. False when refused (a spectrum, a colour image shown in
+     * colour).
+     */
+    setProjection(p) {
+        if (!this.plans || this.header?.mrs || (p && this.effectiveColormap === 'rgb'))
+            return false;
+        const next = p ? {slab: p.slab ?? null} : null;
+        if (JSON.stringify(next) === JSON.stringify(this.projection))
+            return true;
+        this.projection = next;
+        this._generation++;
+        for (const view of VIEWS)
+            this.requestSlice(view);
+        this._emit('onProjection', this);
+        // The value under a still pointer is the projection's now.
+        if (this._hoverAt) {
+            const at = this._hoverAt;
+            this.hoverIjk = null;
+            this.hover(...at);
+        }
+        return true;
+    }
+
+    toggleProjection() {
+        return this.setProjection(this.projection ? null : {slab: null});
+    }
+
+    /** A thinner (+1) or thicker (-1) slab, within SLABS_MM. */
+    stepSlab(d) {
+        if (!this.projection)
+            return false;
+        const i = Math.max(SLABS_MM.indexOf(this.projection.slab), 0);
+        return this.setProjection({slab: SLABS_MM[Math.min(Math.max(i + d, 0), SLABS_MM.length - 1)]});
+    }
+
+    /** What a request adds to ask for the projection shown (and of which view, for a value). */
+    _projected(view = null) {
+        if (!this.projection)
+            return {};
+        return {projection: 'max', ...(this.projection.slab ? {slab: this.projection.slab} : {}), ...(view ? {view} : {})};
+    }
+
+    /** How many times larger than whole the views show their slices. */
+    get zoomFactor() {
+        return 2 ** (this.zoomSteps / 2);
+    }
+
+    /** The point of `view`'s slices (fractions of image pixels) its zoom is around. */
+    zoomPoint(view) {
+        const plan = this.plans[view];
+        const c = this.zoomCenter ?? this.cursor.map(x => x + 0.5);
+        return [plan.h_flip ? plan.width - c[plan.h_axis] : c[plan.h_axis], plan.v_flip ? plan.height - c[plan.v_axis] : c[plan.v_axis]];
+    }
+
+    _setZoomPoint(view, center, col, row) {
+        const plan = this.plans[view];
+        const within = (x, n) => Math.min(Math.max(x, 0), n);
+        center[plan.h_axis] = within(plan.h_flip ? plan.width - col : col, plan.width);
+        center[plan.v_axis] = within(plan.v_flip ? plan.height - row : row, plan.height);
+        return center;
+    }
+
+    /**
+     * Zoom the three views in by `steps` times √2 (out when negative). With
+     * a point (col, row) of `view`'s image, that point stays where it is in
+     * the view: (offCol, offRow) pixels of the image not zoomed away from
+     * the middle of its area (the pointer). Without one, around what the
+     * views show (the cursor at first).
+     */
+    zoomBy(view, steps, col = null, row = null, offCol = 0, offRow = 0) {
+        if (!this.plans?.[view] || !this.grid || this.header?.mrs)
+            return;
+        const longest = Math.max(...this.grid.shape);
+        let most = 0;
+        while (most < ZOOM_STEPS && longest / 2 ** ((most + 1) / 2) >= ZOOM_VOXELS)
+            most++;
+        const next = Math.min(Math.max(this.zoomSteps + Math.trunc(steps), 0), most);
+        if (next === this.zoomSteps)
+            return;
+        if (next === 0) {
+            this.resetZoom();
+            return;
+        }
+        const center = (this.zoomCenter ?? this.cursor.map(x => x + 0.5)).slice();
+        const factor = 2 ** (next / 2);
+        if (col !== null)
+            this._setZoomPoint(view, center, col - offCol / factor, row - offRow / factor);
+        this.zoomSteps = next;
+        this.zoomCenter = center;
+        this._emit('onZoom', this);
+    }
+
+    /** Zoomed in: show point (col, row) of `view`'s image in the middle of the view. */
+    panTo(view, col, row) {
+        if (!this.zoomSteps || !this.plans?.[view] || !Number.isFinite(col) || !Number.isFinite(row))
+            return;
+        this.zoomCenter = this._setZoomPoint(view, (this.zoomCenter ?? this.cursor.map(x => x + 0.5)).slice(), col, row);
+        this._emit('onZoom', this);
+    }
+
+    /** The whole slices again. */
+    resetZoom() {
+        if (!this.zoomSteps && !this.zoomCenter)
+            return;
+        this.zoomSteps = 0;
+        this.zoomCenter = null;
+        this._emit('onZoom', this);
+    }
+
+    /**
+     * Zoomed in: bring the cursor back in sight along `axis` of the grid
+     * when a key or the wheel moved it out of what the views show there.
+     */
+    _followCursor(axis) {
+        if (!this.zoomSteps || !this.zoomCenter)
+            return;
+        const half = this.grid.shape[axis] / this.zoomFactor / 2;
+        const at = this.cursor[axis] + 0.5;
+        if (Math.abs(at - this.zoomCenter[axis]) <= half)
+            return;
+        // (With some room: a held key does not move the views at each step.)
+        this.zoomCenter[axis] = at < this.zoomCenter[axis] ? at + 0.75 * half : at - 0.75 * half;
+        this._emit('onZoom', this);
+    }
+
+    /**
      * Move the slice of `view` by `steps` (positive = towards slice_up_label).
      * A step is one voxel thick: `slice_step` slices of a resampled grid.
      */
@@ -297,6 +464,7 @@ var ViewState = class ViewState {
             return;
         this.cursor[axis] = next;
         this.requestSlice(view);
+        this._followCursor(axis);
         this._cursorChanged();
     }
 
@@ -313,6 +481,21 @@ var ViewState = class ViewState {
         for (const v of changed)
             this.requestSlice(v);
         this._cursorChanged();
+        // In a projection: then to the voxel of that ray where the maximum is.
+        if (this.projection) {
+            const generation = this._generation;
+            this._client.value(next, this._projected(view)).then(reply => {
+                const still = this.cursor.every((c, i) => c === next[i]);
+                if (this._destroyed || generation !== this._generation || !still || !Array.isArray(reply.ijk))
+                    return;
+                this.cursor = reply.ijk.slice();
+                for (const v of VIEWS) {
+                    if (v !== view)
+                        this.requestSlice(v);
+                }
+                this._cursorChanged();
+            }, () => {});
+        }
     }
 
     /**
@@ -350,10 +533,22 @@ var ViewState = class ViewState {
         this.cursor = this.grid.shape.map(n => Math.floor(n / 2));
         for (const view of VIEWS)
             this.requestSlice(view);
+        // Zoomed in: around the centre too.
+        if (this.zoomSteps) {
+            this.zoomCenter = this.cursor.map(x => x + 0.5);
+            this._emit('onZoom', this);
+        }
         this._cursorChanged();
     }
 
     async setDisplay({mode, colormap}) {
+        // A colour image shown in colour has no maximum projection: it ends
+        // before (slices asked meanwhile would be refused).
+        if (colormap && this.projection && (colormap === 'rgb' || (colormap === 'auto' && this.colormaps?.[0] === 'rgb'))) {
+            this.projection = null;
+            this._generation++;
+            this._emit('onProjection', this);
+        }
         const params = {};
         if (mode) {
             params.mode = mode;
@@ -368,6 +563,9 @@ var ViewState = class ViewState {
         this.plans = reply.plans;
         if (reply.cursor)
             this.cursor = reply.cursor;
+        // Another grid: as much zoom, around the cursor.
+        if (mode && this.zoomSteps)
+            this.zoomCenter = this.cursor.map(x => x + 0.5);
         this.colormap = reply.colormap;
         if (reply.effective_colormap)
             this.effectiveColormap = reply.effective_colormap;
@@ -375,6 +573,11 @@ var ViewState = class ViewState {
             this.displayWindow = reply.display_window;
         if (reply.palette)
             this.palette = reply.palette;
+        // (A colour image shown in colour has no maximum projection.)
+        if (this.projection && this.effectiveColormap === 'rgb') {
+            this.projection = null;
+            this._emit('onProjection', this);
+        }
         this._generation++;
         // The image under the pointer changed: wait for the next motion.
         this._hoverAt = null;
@@ -383,6 +586,8 @@ var ViewState = class ViewState {
             this._emit('onReading', this);
         }
         this._emit('onHeader', this);
+        if (mode && this.zoomSteps)
+            this._emit('onZoom', this);
         for (const view of VIEWS)
             this.requestSlice(view);
         this._cursorChanged();
@@ -448,7 +653,47 @@ var ViewState = class ViewState {
      * wanted volume is asked next, and a volume being decompressed is asked
      * again every VOLUME_POLL_MS until it is there.
      */
+    /** Show volume `k` (the slider, keys): a volume chosen stops the playing. */
     setVolume(k) {
+        this.play(false);
+        this._setVolume(k);
+    }
+
+    /**
+     * Play the volumes of a 4D image (true), PLAY_PER_SECOND a second, from
+     * the last back to the first; each next one is asked only once the one
+     * asked is shown (decompressed). False: stop. False when refused.
+     */
+    play(on) {
+        if (!on) {
+            if (this._playTimer)
+                GLib.source_remove(this._playTimer);
+            this._playTimer = 0;
+            if (this.playing) {
+                this.playing = false;
+                this._emit('onPlaying', this);
+            }
+            return true;
+        }
+        if (!this.browsable() || this._destroyed)
+            return false;
+        if (this.playing)
+            return true;
+        this.playing = true;
+        this._playTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.round(1000 / PLAY_PER_SECOND), () => {
+            if (this._destroyed || !this.playing) {
+                this._playTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            if (!this._volumeInFlight && !this._volumeTimer && this.volume === this.volumeTarget)
+                this._setVolume((this.volume + 1) % this.header.n_volumes);
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._emit('onPlaying', this);
+        return true;
+    }
+
+    _setVolume(k) {
         if (!this.browsable())
             return;
         k = Math.min(Math.max(Math.round(k), 0), this.header.n_volumes - 1);
@@ -616,7 +861,7 @@ var ViewState = class ViewState {
         this._dirty[view] = false;
         const index = this.sliceIndex(view);
         const generation = this._generation;
-        this._client.slice(view, index).then(reply => {
+        this._client.slice(view, index, undefined, this._projected()).then(reply => {
             this._inFlight[view] = false;
             if (this._destroyed)
                 return;
@@ -681,14 +926,16 @@ var ViewState = class ViewState {
         const ijk = this.hoverIjk.slice();
         const view = this.hoverView;
         const current = () => this.hoverIjk && view === this.hoverView && ijk.every((c, i) => c === this.hoverIjk[i]);
-        this._client.value(ijk).then(reply => {
+        this._client.value(ijk, this._projected(view)).then(reply => {
             this._valueInFlight = false;
             if (this._destroyed || !this.hoverIjk)
                 return;
             // Only the voxel still under the pointer is shown (no stale flash).
             if (current()) {
+                // (In a projection: the voxel of the ray where the maximum is.)
                 this.reading = {ijk, voxel: reply.voxel, value: reply.value, rgb: reply.rgb ?? null,
-                    labelVolume: reply.label_volume_mm3 ?? null, labelName: reply.label_name ?? null, world: reply.world};
+                    labelVolume: reply.label_volume_mm3 ?? null, labelName: reply.label_name ?? null, world: reply.world,
+                    projected: reply.projection === 'max', at: reply.ijk ?? ijk};
                 this._emit('onReading', this);
             }
             if (this._valueDirty || !current())
@@ -714,10 +961,11 @@ var ViewState = class ViewState {
     destroy() {
         this._destroyed = true;
         this._cb = {};
-        for (const id of [this._volumeTimer, this._timecourseTimer]) {
+        for (const id of [this._volumeTimer, this._timecourseTimer, this._playTimer]) {
             if (id)
                 GLib.source_remove(id);
         }
+        this._playTimer = 0;
         this._volumeTimer = this._timecourseTimer = 0;
     }
 };
@@ -727,6 +975,26 @@ var ViewState = class ViewState {
  * ultrasound clip, one DICOM image): the one that holds the slice whole.
  * null for an image with depth (or spectroscopy).
  */
+/**
+ * The histogram to show below the panel's sections: the backend's
+ * (`stats.histogram`) for grey levels, with the window they are shown with;
+ * null for labels, colours, a spectrum or when hidden ([panel] histogram).
+ */
+function histogramOf(state) {
+    const s = state?.stats;
+    if (!s?.histogram || state.header?.mrs || state.effectiveColormap !== 'gray' || state.options?.showHistogram === false)
+        return null;
+    return {histogram: s.histogram, window: state.displayWindow ?? s.window};
+}
+
+/** What the views show in a maximum projection: "MIP" or "MIP 20 mm"; '' for slices. */
+function projectionText(state) {
+    const p = state?.projection;
+    if (!p)
+        return '';
+    return p.slab ? `MIP ${formatNumber(p.slab, 3)} mm` : 'MIP';
+}
+
 function singleView(state) {
     const h = state.header;
     if (!h || h.mrs || !state.plans || (h.shape[2] ?? 1) !== 1)
@@ -846,8 +1114,9 @@ function formatNumber(x, digits = 4) {
 
 /**
  * Metadata for the side panel, in four sections laid out two by two
- * (Geometry | Data, File | Affine). Values stay short so that the panel fits
- * without scrolling. Each section is {title, rows: [[key, value]...]} or
+ * (Geometry | Data, File | Affine), with before the affine the patient of a
+ * DICOM image when shown, and after it the acquisition a BIDS dataset tells.
+ * Values stay short so that the four sections fit without scrolling. Each section is {title, rows: [[key, value]...]} or
  * {title, text} for the affine. `pending`: the statistics are still being
  * computed; their rows are kept in place with "…" so that nothing moves when
  * they arrive.
@@ -878,9 +1147,11 @@ function metadataSections(state, {pending = false} = {}) {
     if (h.slope !== 1 || h.inter !== 0)
         data.push(['Scaling', `× ${formatNumber(h.slope)} + ${formatNumber(h.inter)}`, 'scaling']);
     const s = state.stats;
-    if (s?.labels.is_labels) {
+    if (s?.labels.is_labels)
         data.push(['Labels', s.labels.binary ? 'binary mask' : String(s.labels.n_labels), 'labels']);
-    } else if (s) {
+    // Grey levels have a range and a window: an image of intensities, or
+    // labels shown in grey levels (not in their colours).
+    if (s && (!s.labels.is_labels || state.effectiveColormap === 'gray')) {
         data.push(['Range', `${formatNumber(s.min)} – ${formatNumber(s.max)}`, 'range']);
         // The colours of an RGB image are shown as they are, without a window.
         if (state.effectiveColormap !== 'rgb') {
@@ -888,7 +1159,7 @@ function metadataSections(state, {pending = false} = {}) {
             const how = {manual: ' (set by hand)', first: ' (first volume)', file: ' (from the file)'}[w.source] ?? '';
             data.push(['Window', `${formatNumber(w.low)} – ${formatNumber(w.high)}${how}`, 'window']);
         }
-    } else if (pending) {
+    } else if (!s && pending) {
         data.push(['Range', '…', 'range'], ['Window', '…', 'window']);
     }
     if (h.intent && h.intent !== 'none')
@@ -920,6 +1191,11 @@ function metadataSections(state, {pending = false} = {}) {
     // DICOM: who the images are of, only when asked ([dicom] show-patient).
     if (state.options?.showPatient && h.dicom?.patient?.length)
         sections.splice(3, 0, {title: 'Patient', rows: h.dicom.patient.map(([k, v]) => [k, v, 'patient'])});
+    // What the JSON sidecars of a BIDS dataset tell of the acquisition (the
+    // backend makes the rows), unless hidden ([panel] acquisition). Last:
+    // the four sections every image has keep their places.
+    if (Array.isArray(h.bids?.rows) && h.bids.rows.length && state.options?.showAcquisition !== false)
+        sections.push({title: 'Acquisition (JSON sidecar)', rows: h.bids.rows.map(([k, v]) => [String(k), String(v), 'acquisition'])});
     return sections;
 }
 
@@ -1041,6 +1317,9 @@ function readoutText(state) {
     } else {
         text = formatNumber(r.value, 4);
     }
+    // In a projection: the largest value along the ray, at the voxel where it is.
+    if (r.projected)
+        text = `max ${text}`;
     if (state.options?.hoverCoordinates && state.header.orientation_known && r.world)
         text += `\n${r.world.map(c => (Number.isFinite(c) ? c.toFixed(1) : '?')).join(', ')} mm`;
     return text;

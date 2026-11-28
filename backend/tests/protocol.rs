@@ -113,15 +113,9 @@ fn out_of_range_indices_are_clamped_or_refused() {
 fn environment_limits_are_clamped() {
     use gnome_nifti_preview::volume::bytes_from_env;
     let range = (16 << 20, 64 << 30);
-    for (value, expected) in [
-        ("abc", 7),
-        ("-1", 7),
-        ("", 7),
-        ("0", 16 << 20),
-        ("99999999999999999999", 7),
-        ("18446744073709551615", 64 << 30),
-        (" 123456789 ", 123456789),
-    ] {
+    for (value, expected) in
+        [("abc", 7), ("-1", 7), ("", 7), ("0", 16 << 20), ("99999999999999999999", 7), ("18446744073709551615", 64 << 30), (" 123456789 ", 123456789)]
+    {
         let name = format!("NP_TEST_BYTES_{}", value.len());
         std::env::set_var(&name, value);
         assert_eq!(bytes_from_env(&name, 7, range), expected, "{value:?}");

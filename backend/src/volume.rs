@@ -11,11 +11,11 @@ use crate::header::{self, DType, Endian};
 use crate::image::ImageHeader;
 use crate::labels::{self, LabelInfo};
 use crate::mrs::{Mrs, Spectrum};
-use crate::orientation::{self, Mat4, ViewPlan};
+use crate::orientation::{self, Grid, Mat4, ViewPlan};
 use crate::source::{self, Opened, Storage, Stream};
 use crate::store::{Fetch, VolumeStore};
-use crate::window::{self, Window};
 use crate::voxel::VoxelValue;
+use crate::window::{self, Window};
 
 pub const DEFAULT_MAX_BYTES: u64 = 3 << 30;
 /// Bounds of NIFTI_PREVIEW_MAX_BYTES (16 MiB to 64 GiB).
@@ -46,6 +46,42 @@ pub struct Stats {
     pub min: Option<Value>,
     pub max: Option<Value>,
     pub notes: Vec<String>,
+    /// The values of the sample, for grey levels (None for the colours of
+    /// an RGB image).
+    pub histogram: Option<Histogram>,
+}
+
+/// Classes of a histogram.
+pub const HISTOGRAM_BINS: usize = 64;
+
+/// How many values of the statistics' sample fall in each of
+/// `HISTOGRAM_BINS` classes, from the smallest value (`low`) to the largest
+/// (`high`, in the last class).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    pub low: f64,
+    pub high: f64,
+    pub counts: Vec<u64>,
+}
+
+impl Histogram {
+    /// The histogram of the finite values of `sample`; None for fewer than
+    /// two different values.
+    pub fn of(sample: &[f32]) -> Option<Histogram> {
+        let finite = sample.iter().filter(|x| x.is_finite()).map(|&x| x as f64);
+        let (low, high) = finite.clone().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+        // (No finite value: low is infinite and high below it.)
+        if high <= low {
+            return None;
+        }
+        let mut counts = vec![0u64; HISTOGRAM_BINS];
+        for x in finite {
+            // (In this order, as the reference computes it.)
+            let k = ((x - low) / (high - low) * HISTOGRAM_BINS as f64).floor();
+            counts[(k.max(0.0) as usize).min(HISTOGRAM_BINS - 1)] += 1;
+        }
+        Some(Histogram { low, high, counts })
+    }
 }
 
 pub struct Volume {
@@ -78,6 +114,8 @@ pub struct Volume {
     percentiles: (f64, f64),
     window_policy: WindowPolicy,
     first_window: Option<Window>,
+    /// Where the labels of a volume are, once counted (the volume, its answer).
+    label_extent: Option<(usize, Option<LabelExtent>)>,
     window_override: Option<Window>,
     /// The window a DICOM file gives, used unless `use_file_window` is off.
     file_window: Option<Window>,
@@ -87,6 +125,11 @@ pub struct Volume {
     /// FreeSurfer parcellation), "freesurfer" or "random"; a user table wins.
     label_colors: &'static str,
     custom_lut: Option<std::sync::Arc<crate::lut::Table>>,
+    /// What a BIDS dataset keeps beside the image (`bids`).
+    pub beside: crate::bids::Beside,
+    /// The table of its labels: alone, and over FreeSurfer's (for a label
+    /// map that looks like one of its parcellations).
+    sidecar_luts: Option<Box<[crate::lut::Table; 2]>>,
     /// Local disk or network file system.
     pub storage: crate::storage::Storage,
 }
@@ -112,6 +155,19 @@ pub fn window_source(policy: WindowPolicy, overridden: bool) -> &'static str {
 /// The centre of mass of the labels (voxel coordinates), and the labelled
 /// voxels at each index of each axis.
 pub type LabelExtent = ([f64; 3], [Vec<u64>; 3]);
+
+/// How far apart the qform and the sform of a file may be when both are for
+/// the same space, before it is said: the angle between an axis in one and in
+/// the other (degrees), and the distance between their origins (mm). Rounding
+/// to the 32 bits of the header moves them by hundredths of that.
+const XFORM_DEGREES: f64 = 2.0;
+const XFORM_MM: f64 = 2.0;
+/// ...or this many of the image's smallest voxels, when that is less.
+const XFORM_VOXELS: f64 = 2.0;
+
+/// The share of the automatic window, from its dark end, under which a
+/// voxel is background and not signal.
+const SIGNAL_FLOOR: f64 = 0.05;
 
 /// At most this many volumes keep their statistics.
 const STATS_KEPT: usize = 64;
@@ -179,7 +235,10 @@ pub fn about(h: &ImageHeader, compressed: bool, file_size: u64) -> Value {
     // Trailing dimensions of 1 after the third are left out, as in the panel.
     let ndim = h.shape.iter().rposition(|&d| d > 1).map_or(3, |i| i + 1).max(3).min(h.shape.len());
     let mut rows = vec![
-        ("Format".to_string(), format!("{}{}", h.format.label(compressed), if compressed && h.format != crate::image::Format::Mgh { ", gzip" } else { "" })),
+        (
+            "Format".to_string(),
+            format!("{}{}", h.format.label(compressed), if compressed && h.format != crate::image::Format::Mgh { ", gzip" } else { "" }),
+        ),
         ("Size".to_string(), crate::error::size_text(file_size)),
         ("Dimensions".to_string(), h.shape[..ndim].iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" × ")),
         ("Datatype".to_string(), h.dtype.label().to_string()),
@@ -218,6 +277,21 @@ impl Volume {
     }
 
     pub fn open_with(path: &Path, max_bytes: u64, options: source::ReadOptions) -> Result<Volume> {
+        let mut v = Self::open_alone(path, max_bytes, options)?;
+        // What a BIDS dataset tells of a NIfTI image: its acquisition, the
+        // names of its labels.
+        if v.header.format.is_nifti() {
+            // (Over the network, the image's own files only: no folder is listed.)
+            v.beside = if v.storage.network { crate::bids::read_own(path) } else { crate::bids::read(path) };
+            v.sidecar_luts =
+                v.beside.labels.as_ref().map(|l| Box::new([crate::bids::table(l, None), crate::bids::table(l, Some(crate::lut::freesurfer()))]));
+        }
+        Ok(v)
+    }
+
+    /// The file alone: no other file of a BIDS dataset is looked for (a
+    /// thumbnail, made where the image is the only file there is).
+    pub fn open_alone(path: &Path, max_bytes: u64, options: source::ReadOptions) -> Result<Volume> {
         let opened = source::open_with(path, options)?;
         Self::from_opened(path, opened, max_bytes)
     }
@@ -260,18 +334,94 @@ impl Volume {
             percentiles: (window::LOW_PERCENTILE, window::HIGH_PERCENTILE),
             window_policy: WindowPolicy::PerVolume,
             first_window: None,
+            label_extent: None,
             window_override: None,
             file_window,
             use_file_window: true,
             palette: "gray",
             label_colors: "auto",
             custom_lut: None,
+            beside: crate::bids::Beside::default(),
+            sidecar_luts: None,
             storage: storage_info,
         })
     }
 
     pub fn n_voxels(&self) -> usize {
         self.shape3.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).unwrap_or(usize::MAX)
+    }
+
+    /// What to tell of a NIfTI file whose qform and sform do not agree. The
+    /// sform is the one shown (nibabel's rule), and other software reads the
+    /// qform first: the same file then looks different there. Said when the
+    /// two give the voxel axes different anatomical directions (left and
+    /// right swapped...), whatever spaces they are for; and, when both are
+    /// for the same space (the same code), when their axes are more than
+    /// `XFORM_DEGREES` apart or their origins more than `XFORM_MM` (or than
+    /// `XFORM_VOXELS` voxels, for an image of small voxels). Two transforms
+    /// for different spaces (scanner and template) may differ.
+    fn xform_conflict(&self) -> Option<String> {
+        let n = self.header.nifti.as_ref()?;
+        if n.qform_code == 0 || n.sform_code == 0 || !self.orientation_known {
+            return None;
+        }
+        // A quaternion longer than 1 (nibabel refuses it), or numbers that
+        // are not finite.
+        let qform = n.qform_affine().ok().filter(|q| q.iter().take(3).flatten().all(|x| x.is_finite()));
+        let Some(qform) = qform else {
+            return Some(
+                "The qform of this file is not valid. The sform is shown; software that reads the qform first may refuse the file or misplace the image."
+                    .to_string(),
+            );
+        };
+        let gap = orientation::gap(&qform, &n.sform_affine());
+        let (q, s) = (&gap.codes.0, &gap.codes.1);
+        if q != s || gap.mirrored {
+            // Each voxel axis that the two point opposite ways along, and
+            // whether that is all they disagree on.
+            let pairs = [("LR", "left and right"), ("AP", "front and back"), ("IS", "top and bottom")];
+            let mut swapped = Vec::new();
+            let mut only_swaps = q != s;
+            for (a, b) in q.chars().zip(s.chars()).filter(|(a, b)| a != b) {
+                match pairs.iter().find(|(pair, _)| pair.contains(a) && pair.contains(b)) {
+                    Some((_, name)) if !swapped.contains(name) => swapped.push(*name),
+                    Some(_) => {}
+                    None => only_swaps = false,
+                }
+            }
+            let there = if only_swaps { format!("swaps {}", swapped.join(", ")) } else { "shows another orientation".to_string() };
+            // (The same letters, mirrored: sheared so far that the nearest
+            // anatomical directions do not tell.)
+            let how = if q == s { "one is the mirror image of the other".to_string() } else { format!("qform {q}, sform {s}") };
+            return Some(format!(
+                "The qform and the sform of this file disagree on its orientation ({how}). The sform is shown; software that reads the qform first {there}."
+            ));
+        }
+        if n.qform_code != n.sform_code {
+            return None;
+        }
+        // The smallest voxel size the sform gives (mm), when it gives one.
+        let unit = self.mm_per_unit();
+        let sizes = (0..3).map(|c| (0..3).map(|r| n.srow[r][c] * unit).map(|x| x * x).sum::<f64>().sqrt());
+        let voxel = sizes.filter(|x| x.is_finite() && *x > 0.0).fold(f64::INFINITY, f64::min);
+        let mm = gap.origin * unit;
+        let far = mm > XFORM_MM.min(XFORM_VOXELS * voxel);
+        let mut apart = Vec::new();
+        if gap.degrees > XFORM_DEGREES {
+            apart.push(format!("their axes by {:.1}°", gap.degrees));
+        }
+        if far {
+            // (To the micrometre under a millimetre: an image of small voxels.)
+            apart.push(if mm >= 1.0 { format!("their origins by {mm:.1} mm") } else { format!("their origins by {mm:.3} mm") });
+        }
+        if apart.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "The qform and the sform of this file are for the same space ({}) but differ: {}. The sform is shown; software that reads the qform first places the image differently.",
+            header::xform_label(n.sform_code),
+            apart.join(", ")
+        ))
     }
 
     pub fn header_info(&self) -> Value {
@@ -296,15 +446,17 @@ impl Volume {
                 format!("Oblique acquisition ({obliq:.1}°): views follow the nearest anatomical axes, data are not resampled.")
             });
         }
+        if !single_voxel {
+            warnings.extend(self.xform_conflict());
+        }
+        warnings.extend(self.beside.notes.iter().cloned());
         let n_volumes = h.n_volumes();
         if let Some(m) = &self.mrs {
             let fixed = m.first_index_only();
             if !fixed.is_empty() {
                 let list: Vec<String> = fixed.iter().map(|(t, n)| format!("{t} ({n})")).collect();
-                warnings.push(format!(
-                    "The spectrum uses index 0 of {}: these dimensions hold different signals and are not averaged.",
-                    list.join(", ")
-                ));
+                warnings
+                    .push(format!("The spectrum uses index 0 of {}: these dimensions hold different signals and are not averaged.", list.join(", ")));
             }
         }
         // What assembling a DICOM series found (images left out, slices
@@ -320,7 +472,12 @@ impl Volume {
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (qform_code, sform_code) = h.nifti.as_ref().map_or((0, 0), |n| (n.qform_code, n.sform_code));
         let fields: Vec<Value> = h.fields.iter().map(|(k, v)| json!([k, v])).collect();
-        json!({
+        // The acquisition a BIDS sidecar tells, as rows for the panel.
+        let bids = match self.beside.rows.as_slice() {
+            [] => Value::Null,
+            rows => json!({"rows": rows.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>()}),
+        };
+        let mut info = json!({
             "path": self.path.to_string_lossy(),
             "name": name,
             "file_size": self.file_size,
@@ -363,7 +520,10 @@ impl Volume {
                 "series_count": d.catalog.as_ref().map(|c| c.related(d.series_uid.as_deref()).len()),
                 "dicomdir": d.catalog.as_ref().is_some_and(|c| c.dicomdir),
             })),
-        })
+        });
+        // (One key more than the macro takes at once.)
+        info["bids"] = bids;
+        info
     }
 
     pub fn plans(&self, mode: &str) -> Result<[ViewPlan; 3]> {
@@ -504,10 +664,7 @@ impl Volume {
         let itemsize = self.header.dtype.itemsize();
         let mut items = Vec::new();
         let complete = self.store.timecourse(index, itemsize, &mut items)?;
-        let values = items
-            .iter()
-            .map(|item| item.and_then(|b| Some(self.scaled_f32(&b[..itemsize], 0) as f64).filter(|v| v.is_finite())))
-            .collect();
+        let values = items.iter().map(|item| item.and_then(|b| Some(self.scaled_f32(&b[..itemsize], 0) as f64).filter(|v| v.is_finite()))).collect();
         Ok((values, complete))
     }
 
@@ -623,7 +780,11 @@ impl Volume {
                     let mut a = [0u8; $n];
                     a.copy_from_slice(&raw[i * $n..i * $n + $n]);
                     let v = if e == Endian::Little { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) };
-                    if identity { v as f32 } else { (v as f64 * slope + inter) as f32 }
+                    if identity {
+                        v as f32
+                    } else {
+                        (v as f64 * slope + inter) as f32
+                    }
                 };
                 self.gather(plan, index, nearest, get, out)
             }};
@@ -761,9 +922,7 @@ impl Volume {
             } else {
                 u64::from_be_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
             } as i128),
-            DType::U8 | DType::I8 | DType::I16 | DType::U16 | DType::I32 | DType::U32 => {
-                Some(decode_f64(raw, i, self.header.dtype, e) as i128)
-            }
+            DType::U8 | DType::I8 | DType::I16 | DType::U16 | DType::I32 | DType::U32 => Some(decode_f64(raw, i, self.header.dtype, e) as i128),
             _ => None,
         };
         integer.map(VoxelValue::Integer).unwrap_or_else(|| VoxelValue::Float(decode_f64(raw, i, self.header.dtype, e)))
@@ -796,11 +955,22 @@ impl Volume {
     /// Where the labels of a segmentation are: the centre of mass of its
     /// labelled voxels (voxel coordinates), and how many labelled voxels each
     /// index along each axis holds. None for an image that is not a label
-    /// map, or has no label.
+    /// map, or has no label. Counted once per volume shown.
     pub fn label_extent(&mut self) -> Result<Option<LabelExtent>> {
         if !self.stats()?.labels.is_labels {
             return Ok(None);
         }
+        if let Some((volume, extent)) = &self.label_extent {
+            if *volume == self.current {
+                return Ok(extent.clone());
+            }
+        }
+        let extent = self.count_label_extent();
+        self.label_extent = Some((self.current, extent.clone()));
+        Ok(extent)
+    }
+
+    fn count_label_extent(&self) -> Option<LabelExtent> {
         let raw = self.raw();
         let [nx, ny, _] = self.shape3;
         let mut planes = [vec![0u64; self.shape3[0]], vec![0u64; self.shape3[1]], vec![0u64; self.shape3[2]]];
@@ -819,9 +989,105 @@ impl Volume {
             n += 1;
         }
         if n == 0 {
+            return None;
+        }
+        Some((sum.map(|s| s / n as f64), planes))
+    }
+
+    /// How many voxels of the volume shown hold signal, at each index along
+    /// each axis of `grid` (the grid of the views: the voxels' own, or for
+    /// an oblique image the one along the anatomical axes, where a voxel is
+    /// counted at the grid point nearest to its centre). In a label map: the
+    /// labelled voxels. In any other image: the voxels above the darkest
+    /// twentieth of the automatic window (not of a window set by hand, which
+    /// would move them). None when no voxel does, for an image of one value,
+    /// and for one drawn inverted (a DICOM image in MONOCHROME1, whose
+    /// background is its brightest value).
+    ///
+    /// One voxel in `stride` is read along each axis (all of them with 1):
+    /// a large image is not read whole for this. (The labels of a
+    /// segmentation on its own grid are counted once for several uses, all
+    /// of them.)
+    pub fn signal_profiles(&mut self, grid: &Grid, stride: usize) -> Result<Option<[Vec<u64>; 3]>> {
+        let stride = stride.max(1);
+        let inverted = self.inverted();
+        let stats = self.stats()?;
+        let labels = stats.labels.is_labels;
+        if !labels && (stats.window.status != crate::window::Status::Ok || inverted) {
             return Ok(None);
         }
-        Ok(Some((sum.map(|s| s / n as f64), planes)))
+        let edge = (stats.window.low + SIGNAL_FLOOR * (stats.window.high - stats.window.low)) as f32;
+        if labels && !grid.resampled {
+            return Ok(self.label_extent()?.map(|(_, planes)| planes));
+        }
+        let raw = self.raw();
+        // (A NaN is not above the edge: no signal.)
+        let signal = |i: usize| {
+            if labels {
+                let v = self.exact_value(raw, i);
+                v.is_finite() && !v.is_zero()
+            } else {
+                self.scaled_f32(raw, i) > edge
+            }
+        };
+        let [nx, ny, nz] = self.shape3;
+        let mut planes = grid.shape.map(|n| vec![0u64; n]);
+        let mut any = false;
+        if !grid.resampled {
+            for z in (0..nz).step_by(stride) {
+                for y in (0..ny).step_by(stride) {
+                    let first = nx * (y + ny * z);
+                    let mut row = 0u64;
+                    for x in (0..nx).step_by(stride) {
+                        if signal(first + x) {
+                            planes[0][x] += 1;
+                            row += 1;
+                        }
+                    }
+                    planes[1][y] += row;
+                    planes[2][z] += row;
+                    any |= row > 0;
+                }
+            }
+            return Ok(any.then_some(planes));
+        }
+        // Voxel coordinates to grid coordinates: through the world, along
+        // whose axes the grid lies.
+        let (a, g) = (&self.affine, &grid.affine);
+        let to_grid = |r: usize, v: [f64; 3]| (a[r][0] * v[0] + a[r][1] * v[1] + a[r][2] * v[2] + a[r][3] - g[r][3]) / g[r][r];
+        let step = [0, 1, 2].map(|r| a[r][0] / g[r][r]);
+        let last = grid.shape.map(|n| (n - 1) as f64);
+        for z in (0..nz).step_by(stride) {
+            for y in (0..ny).step_by(stride) {
+                let first = nx * (y + ny * z);
+                let start = [0, 1, 2].map(|r| to_grid(r, [0.0, y as f64, z as f64]));
+                for x in (0..nx).step_by(stride) {
+                    if signal(first + x) {
+                        for r in 0..3 {
+                            let at = (start[r] + step[r] * x as f64).round();
+                            // (A NaN from a degenerate affine counts at 0.)
+                            planes[r][at.clamp(0.0, last[r]) as usize] += 1;
+                        }
+                        any = true;
+                    }
+                }
+            }
+        }
+        Ok(any.then_some(planes))
+    }
+
+    /// The exact value of voxel `ijk` of the volume shown (its data loaded,
+    /// the voxel inside the image).
+    pub fn exact_at(&self, ijk: [usize; 3]) -> VoxelValue {
+        let s = self.strides();
+        self.exact_value(self.raw(), ijk[0] * s[0] + ijk[1] * s[1] + ijk[2] * s[2])
+    }
+
+    /// The physical value between voxels of the volume shown (its data
+    /// loaded), at the weights `taps` of its own voxel grid.
+    pub fn interpolated(&self, taps: &orientation::Taps) -> f32 {
+        let raw = self.raw();
+        taps.trilinear(self.strides(), |i| self.scaled_f32(raw, i) as f64) as f32
     }
 
     /// Every label of the volume shown with its number of voxels (one pass;
@@ -847,7 +1113,15 @@ impl Volume {
             }
         }
         let mut out: Vec<(VoxelValue, u64)> = counts.into_values().collect();
-        out.sort_by(|a, b| if a.0.less_than(b.0) { std::cmp::Ordering::Less } else if b.0.less_than(a.0) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+        out.sort_by(|a, b| {
+            if a.0.less_than(b.0) {
+                std::cmp::Ordering::Less
+            } else if b.0.less_than(a.0) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
         Ok((out, complete))
     }
 
@@ -885,11 +1159,13 @@ impl Volume {
         macro_rules! typed {
             ($t:ty, $n:expr, $target:expr) => {{
                 let target: $t = $target;
-                raw.chunks_exact($n).filter(|c| {
-                    let a: [u8; $n] = (*c).try_into().unwrap();
-                    let v = if e == Endian::Little { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) };
-                    v == target
-                }).count() as u64
+                raw.chunks_exact($n)
+                    .filter(|c| {
+                        let a: [u8; $n] = (*c).try_into().unwrap();
+                        let v = if e == Endian::Little { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) };
+                        v == target
+                    })
+                    .count() as u64
             }};
         }
         macro_rules! integer {
@@ -899,7 +1175,9 @@ impl Volume {
                         Ok(target) => typed!($t, $n, target),
                         Err(_) => 0,
                     }
-                } else { 0 }
+                } else {
+                    0
+                }
             }};
         }
         let target = value.as_f64();
@@ -955,12 +1233,16 @@ impl Volume {
         self.stats.clear();
     }
 
-    /// The colour table of the label map shown (FreeSurfer's or the user's),
-    /// None for the generic palette.
+    /// The colour table of the label map shown (FreeSurfer's, the user's,
+    /// or the `_dseg.tsv` of the dataset), None for the generic palette.
     pub fn label_table(&self) -> Option<&crate::lut::Table> {
-        match self.stats.get(&self.current).map(|s| s.labels.scheme) {
-            Some("freesurfer") => Some(crate::lut::freesurfer()),
-            Some("custom") => self.custom_lut.as_deref(),
+        let labels = &self.stats.get(&self.current)?.labels;
+        match labels.scheme {
+            "freesurfer" => Some(crate::lut::freesurfer()),
+            "custom" => self.custom_lut.as_deref(),
+            // Over what the image has without it: FreeSurfer's table for one
+            // of its parcellations.
+            "sidecar" => self.sidecar_luts.as_deref().map(|t| &t[crate::lut::looks_like_freesurfer(&labels.ids) as usize]),
             _ => None,
         }
     }
@@ -977,9 +1259,7 @@ impl Volume {
     pub fn set_window(&mut self, window: Option<(f64, f64)>) -> Result<()> {
         self.window_override = match window {
             None => None,
-            Some((low, high)) if low.is_finite() && high.is_finite() && low < high => {
-                Some(Window { low, high, status: window::Status::Ok })
-            }
+            Some((low, high)) if low.is_finite() && high.is_finite() && low < high => Some(Window { low, high, status: window::Status::Ok }),
             Some(_) => bail!("bad_request", "A window needs finite low < high"),
         };
         Ok(())
@@ -1044,10 +1324,15 @@ impl Volume {
         // run the last two on helper threads.
         let float_like = dtype.is_float() || self.converted();
         let identity = self.header.identity_scaling() && !self.converted();
-        let detect = || labels::detect(
-            |i| self.stored_value(raw, i), self.shape3,
-            (0..n).step_by(step).map(|i| self.stored_value(raw, i)), identity, self.header.intent_code,
-        );
+        let detect = || {
+            labels::detect(
+                |i| self.stored_value(raw, i),
+                self.shape3,
+                (0..n).step_by(step).map(|i| self.stored_value(raw, i)),
+                identity,
+                self.header.intent_code,
+            )
+        };
         let count_nan = || {
             if !float_like {
                 (0, true)
@@ -1076,11 +1361,8 @@ impl Volume {
         let window = window?;
         // DICOM images are intensities (few distinct values in a small or
         // quantised image are not labels), except segmentations (SEG).
-        let mut label_info = if self.header.format == crate::image::Format::Dicom && self.header.intent_code != 1002 {
-            labels::NOT_LABELS
-        } else {
-            label_info
-        };
+        let mut label_info =
+            if self.header.format == crate::image::Format::Dicom && self.header.intent_code != 1002 { labels::NOT_LABELS } else { label_info };
         if label_info.is_labels && !label_info.binary {
             label_info.scheme = if self.custom_lut.is_some() {
                 "custom"
@@ -1088,6 +1370,8 @@ impl Volume {
                 match self.label_colors {
                     "freesurfer" => "freesurfer",
                     "random" => "random",
+                    // The dataset's own table, when it has one.
+                    _ if self.beside.labels.is_some() => "sidecar",
                     _ if crate::lut::looks_like_freesurfer(&label_info.ids) => "freesurfer",
                     _ => "random",
                 }
@@ -1099,8 +1383,12 @@ impl Volume {
         for (j, &scaled) in sample_scaled.iter().enumerate() {
             let v = if identity { self.stored_value(raw, j * step) } else { VoxelValue::Float(scaled as f64) };
             if v.is_finite() {
-                if min.is_none_or(|m| v.less_than(m)) { min = Some(v); }
-                if max.is_none_or(|m| m.less_than(v)) { max = Some(v); }
+                if min.is_none_or(|m| v.less_than(m)) {
+                    min = Some(v);
+                }
+                if max.is_none_or(|m| m.less_than(v)) {
+                    max = Some(v);
+                }
             }
         }
         let mut notes: Vec<String> = match (&self.mrs, self.conversion_note()) {
@@ -1120,10 +1408,13 @@ impl Volume {
                 }
             }
             window::Status::Constant => {
-                let value = min.map(VoxelValue::to_json).map(|v| match v {
-                    Value::String(s) => s,
-                    _ => fmt_g(window.low),
-                }).unwrap_or_else(|| fmt_g(window.low));
+                let value = min
+                    .map(VoxelValue::to_json)
+                    .map(|v| match v {
+                        Value::String(s) => s,
+                        _ => fmt_g(window.low),
+                    })
+                    .unwrap_or_else(|| fmt_g(window.low));
                 notes.push(format!("Constant volume (value {value})."));
             }
             window::Status::Ok => {}
@@ -1133,7 +1424,10 @@ impl Volume {
         }
         let json_value = |v: VoxelValue| if label_info.is_labels { v.to_label_json() } else { v.to_json() };
         let (min, max) = (min.map(json_value), max.map(json_value));
-        Ok(Stats { window, labels: label_info, non_finite, non_finite_exact: exact, min, max, notes })
+        // The values, for grey levels (a label map may be shown in them too);
+        // not the colours of an RGB image.
+        let histogram = if self.is_rgb() { None } else { Histogram::of(&sample_scaled) };
+        Ok(Stats { window, labels: label_info, non_finite, non_finite_exact: exact, min, max, notes, histogram })
     }
 
     /// Strided sample of physical values (f32, for the window).
@@ -1262,9 +1556,7 @@ pub fn decode_f32(raw: &[u8], i: usize, dtype: DType, e: Endian) -> f32 {
             let im = read_le_be!(raw, o + 8, f64, 8, e);
             re.hypot(im) as f32
         }
-        DType::Rgb24 | DType::Rgba32 => {
-            0.299f32 * raw[o] as f32 + 0.587f32 * raw[o + 1] as f32 + 0.114f32 * raw[o + 2] as f32
-        }
+        DType::Rgb24 | DType::Rgba32 => 0.299f32 * raw[o] as f32 + 0.587f32 * raw[o + 1] as f32 + 0.114f32 * raw[o + 2] as f32,
     }
 }
 

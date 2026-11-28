@@ -116,10 +116,7 @@ impl DType {
     }
 
     pub fn is_integer(self) -> bool {
-        matches!(
-            self,
-            DType::U8 | DType::I8 | DType::I16 | DType::U16 | DType::I32 | DType::U32 | DType::I64 | DType::U64
-        )
+        matches!(self, DType::U8 | DType::I8 | DType::I16 | DType::U16 | DType::I32 | DType::U32 | DType::I64 | DType::U64)
     }
 
     pub fn is_float(self) -> bool {
@@ -504,8 +501,7 @@ impl Header {
     /// nibabel's `get_best_affine`: sform, else qform, else the base affine.
     pub fn best_affine(&self) -> Result<[[f64; 4]; 4]> {
         if self.sform_code != 0 {
-            let s = self.srow;
-            return Ok([s[0], s[1], s[2], [0.0, 0.0, 0.0, 1.0]]);
+            return Ok(self.sform_affine());
         }
         if self.qform_code != 0 {
             return self.qform_affine();
@@ -513,7 +509,15 @@ impl Header {
         Ok(self.base_affine())
     }
 
-    fn qform_affine(&self) -> Result<[[f64; 4]; 4]> {
+    /// The sform as an affine (meaningful when `sform_code` is not 0).
+    pub fn sform_affine(&self) -> [[f64; 4]; 4] {
+        let s = self.srow;
+        [s[0], s[1], s[2], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    /// The qform as an affine (meaningful when `qform_code` is not 0); an
+    /// error for a quaternion longer than 1, as nibabel.
+    pub fn qform_affine(&self) -> Result<[[f64; 4]; 4]> {
         let [x, y, z] = self.quatern;
         let w2 = 1.0 - (x * x + y * y + z * z);
         let threshold = -(f32::EPSILON as f64) * 3.0;
@@ -566,11 +570,7 @@ fn quat2mat(w: f64, x: f64, y: f64, z: f64) -> [[f64; 3]; 3] {
     let (wx, wy, wz) = (w * xs, w * ys, w * zs);
     let (xx, xy, xz) = (x * xs, x * ys, x * zs);
     let (yy, yz, zz) = (y * ys, y * zs, z * zs);
-    [
-        [1.0 - (yy + zz), xy - wz, xz + wy],
-        [xy + wz, 1.0 - (xx + zz), yz - wx],
-        [xz - wy, yz + wx, 1.0 - (xx + yy)],
-    ]
+    [[1.0 - (yy + zz), xy - wz, xz + wy], [xy + wz, 1.0 - (xx + zz), yz - wx], [xz - wy, yz + wx, 1.0 - (xx + yy)]]
 }
 
 pub fn unit_label(code: i32) -> &'static str {

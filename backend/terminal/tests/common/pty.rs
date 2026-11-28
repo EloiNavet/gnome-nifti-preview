@@ -151,7 +151,20 @@ impl Pty {
                 }
             }
         });
-        Pty { master, child, out: rx, err, err_reader, initial, term: Term::new(cols, rows, false).raw(), answers, raw: Vec::new(), cols, rows, skip_to_clear: false }
+        Pty {
+            master,
+            child,
+            out: rx,
+            err,
+            err_reader,
+            initial,
+            term: Term::new(cols, rows, false).raw(),
+            answers,
+            raw: Vec::new(),
+            cols,
+            rows,
+            skip_to_clear: false,
+        }
     }
 
     pub fn pid(&self) -> u32 {

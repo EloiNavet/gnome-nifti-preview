@@ -14,11 +14,13 @@ pub fn printable(c: char) -> bool {
 /// `s` without the characters that may not be written (tabs and line
 /// breaks become spaces).
 pub fn clean(s: &str) -> String {
-    s.chars().filter_map(|c| match c {
-        '\t' | '\n' | '\r' => Some(' '),
-        c if printable(c) => Some(c),
-        _ => None,
-    }).collect()
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(' '),
+            c if printable(c) => Some(c),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Cells taken by `c` in a terminal: 0 for combining marks and other
@@ -47,7 +49,11 @@ pub fn width(c: char) -> usize {
         | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F200..=0x1F2FF | 0x1F300..=0x1F64F
         | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7EB | 0x1F90C..=0x1F9FF | 0x1FA70..=0x1FAFF
         | 0x20000..=0x3FFFD);
-    if wide { 2 } else { 1 }
+    if wide {
+        2
+    } else {
+        1
+    }
 }
 
 /// Cells taken by `s` (printable characters only).
@@ -115,6 +121,7 @@ mod tests {
         assert_eq!(str_width("e\u{301}"), 1);
         assert_eq!(str_width("🚀🧠⌚"), 6, "emoji shown wide");
         assert_eq!(str_width("▄■✓"), 3, "block and geometric characters stay narrow");
+        assert_eq!(str_width("\u{1CD00}\u{1CDE5}\u{1FB82}\u{1CEA8}\u{1FBE6}"), 5, "octants and the blocks of Unicode 13 and 16 too");
         assert_eq!(fit("Left-Hippocampus", 8), "Left-Hi…");
         assert_eq!(fit("山田太郎", 5), "山田…");
         assert_eq!(fit("abc", 3), "abc");

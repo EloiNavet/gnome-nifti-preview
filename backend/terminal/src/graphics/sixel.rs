@@ -223,7 +223,7 @@ pub mod tests {
                 rgb.extend_from_slice(&f(x, y));
             }
         }
-        Picture { w, h, rgb }
+        Picture::new(w, h, rgb)
     }
 
     #[test]
@@ -247,10 +247,16 @@ pub mod tests {
             let (palette, index) = quantize(&pic, registers);
             assert!(palette.len() <= registers && palette.len() > registers / 2, "{}", palette.len());
             // Every pixel is near its palette colour.
-            let worst = pic.rgb.chunks(3).zip(&index).map(|(px, &i)| {
-                let c = palette[i as usize];
-                (0..3).map(|ch| (px[ch] as i32 - c[ch] as i32).abs()).max().unwrap()
-            }).max().unwrap();
+            let worst = pic
+                .rgb
+                .chunks(3)
+                .zip(&index)
+                .map(|(px, &i)| {
+                    let c = palette[i as usize];
+                    (0..3).map(|ch| (px[ch] as i32 - c[ch] as i32).abs()).max().unwrap()
+                })
+                .max()
+                .unwrap();
             assert!(worst < if registers == 16 { 90 } else { 40 }, "{registers}: {worst}");
             let (_, _, img) = decode(&encode(&pic, registers));
             assert!(img.iter().all(|p| p[0] <= 100), "every pixel painted");

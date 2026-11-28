@@ -15,6 +15,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = jpeg::decode(data);
     let _ = jpegls::decode(data);
     let _ = j2k::decode(data);
+    // As in a DICOM file, whose header gives the frame's size.
+    let _ = jpeg::decode_sized(data, Some((7, 9)));
+    let _ = jpegls::decode_sized(data, Some((7, 9)));
+    let _ = j2k::decode_sized(data, Some((7, 9)));
     let _ = gnome_nifti_preview::formats::bzip2::decompress(data, 1 << 20, &mut Vec::new());
     for (bits, spp) in [(8, 1), (16, 1), (8, 3), (1, 1)] {
         let desc = pixels::PixelDesc {

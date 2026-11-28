@@ -285,6 +285,12 @@ def make_fixtures(directory, large: bool = True) -> dict[str, str]:
     save(p("sub-001_T1w_LPS.nii.gz"), lps, lps_aff, dtype=np.int16)
     labels, laff = label_phantom()
     save(p("sub-001_dseg.nii.gz"), labels, laff, dtype=np.int16)
+    # What a BIDS dataset keeps beside a segmentation: the names and colours
+    # of its labels (label 6 is left out, and 4 has no colour).
+    with open(p("sub-001_dseg.tsv"), "w", encoding="utf-8") as fh:
+        fh.write("index\tname\tabbreviation\tcolor\n"
+                 "1\tRight anterior\tRA\t#e6194b\n2\tLeft anterior\tLA\t#3cb44b\n3\tRight posterior\tRP\t#4363d8\n"
+                 "4\tLeft posterior\tLP\tn/a\n5\tSuperior (z > 0.4)\tS\t#f58231\n")
     if large:
         brain, blabels, baff = brain_phantom()
         save(p("sub-01_T1w.nii.gz"), brain, baff, dtype=np.int16)
@@ -292,6 +298,11 @@ def make_fixtures(directory, large: bool = True) -> dict[str, str]:
     small, saff = head_phantom((64, 76, 64))
     vol4d = np.stack([small * (1 + 0.01 * t) for t in range(12)], axis=-1)
     save(p("sub-001_bold.nii.gz"), vol4d, saff, dtype=np.int16, zooms=(1.0, 1.0, 1.0, 2.0))
+    # ... and beside an acquisition: its JSON sidecar.
+    with open(p("sub-001_bold.json"), "w", encoding="utf-8") as fh:
+        json.dump({"Manufacturer": "Synthetic", "ManufacturersModelName": "Phantom", "MagneticFieldStrength": 3, "TaskName": "rest",
+                   "RepetitionTime": 2.0, "EchoTime": 0.03, "FlipAngle": 80, "PhaseEncodingDirection": "j-",
+                   "SliceTiming": [0.0, 1.0, 0.5, 1.5]}, fh, indent=2)
     # Spectroscopy (NIfTI-MRS): a single-voxel 1H spectrum and 31P imaging.
     meta = {"SpectrometerFrequency": [123.2], "ResonantNucleus": ["1H"], "EchoTime": 0.03, "RepetitionTime": 2.0,
             "dim_5": "DIM_COIL", "dim_6": "DIM_DYN"}

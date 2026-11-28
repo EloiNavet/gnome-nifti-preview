@@ -246,10 +246,8 @@ impl Tty {
 
     /// Wait for input or a signal, at most `timeout` (None: no limit).
     pub fn wait(&mut self, timeout: Option<Duration>) -> io::Result<Wait> {
-        let mut fds = [
-            libc::pollfd { fd: self.signals_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
-        ];
+        let mut fds =
+            [libc::pollfd { fd: self.signals_r, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 }];
         let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
         // SAFETY: two pollfd structures.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };

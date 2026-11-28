@@ -19,7 +19,7 @@ from . import PROTOCOL_VERSION, __version__
 from . import labels as labels_mod
 from .errors import PreviewError
 from .orientation import MODES, VIEWS, voxel_to_world
-from .render import COLORMAPS, colormap_choices, effective_colormap, render_slice
+from .render import COLORMAPS, colormap_choices, effective_colormap, projected_slices, ray_max, render_projection, render_slice
 from .volume import wire_value, NiftiVolume
 
 MAX_REQUEST_BYTES = 1 << 20
@@ -154,6 +154,7 @@ class Session:
                 "min": wire_value(stats.minimum, stats.labels.is_labels),
                 "max": wire_value(stats.maximum, stats.labels.is_labels),
                 "notes": stats.notes,
+                "histogram": stats.histogram,
             },
             "colormap": self.colormap,
             "effective_colormap": effective_colormap(volume, self.colormap),
@@ -210,6 +211,23 @@ class Session:
         return {"ijk": ijk, "voxel": voxel, "values": values, "complete": True, "progress": 1.0,
                 "volume": volume.current, "repetition_time": info["repetition_time"], "time_units": info["time_units"]}
 
+    @staticmethod
+    def _projection(request):
+        """A maximum projection asked for: None, or (slab in mm or None)."""
+        slab = request.get("slab")
+        if slab is not None:
+            if isinstance(slab, bool) or not isinstance(slab, (int, float)) or not math.isfinite(slab) or slab <= 0:
+                raise PreviewError("bad_request", "'slab' must be a thickness in mm, more than 0")
+            slab = float(slab)
+        projection = request.get("projection")
+        if projection is None:
+            if slab is not None:
+                raise PreviewError("bad_request", "'slab' needs 'projection'")
+            return None
+        if projection != "max":
+            raise PreviewError("bad_request", f"Unknown projection {projection!r} (max)")
+        return (slab,)
+
     def op_slice(self, request):
         volume = self._require_volume()
         view = request.get("view")
@@ -224,10 +242,12 @@ class Session:
         if colormap not in COLORMAPS:
             raise PreviewError("bad_request", f"Unknown colormap {colormap!r}")
         cmap = effective_colormap(volume, colormap)
-        key = (self._effective_mode(), cmap, view, index, volume.current)
+        projection = self._projection(request)
+        slices = None if projection is None else projected_slices(volume, plan, index, projection[0])
+        key = (self._effective_mode(), cmap, view, 0 if slices else index, volume.current, None if slices is None else (slices.start, slices.stop))
         cached = self.cache.get(key)
         if cached is None:
-            rendered = render_slice(volume, plan, index, cmap)
+            rendered = render_slice(volume, plan, index, cmap) if slices is None else render_projection(volume, plan, slices, cmap)
             cached = {
                 "view": view,
                 "index": index,
@@ -238,7 +258,11 @@ class Session:
                 "data": base64.b64encode(rendered.rgb).decode("ascii"),
             }
             self.cache.put(key, cached)
-        return dict(cached)
+        reply = dict(cached, index=index)
+        # (What was asked, not what the cache holds: two slabs may take the same slices.)
+        if slices is not None:
+            reply.update({"projection": "max", "slab": projection[0], "slices": [slices.start, slices.stop - 1]})
+        return reply
 
     def op_value(self, request):
         """Value under grid point ``ijk``: that of the nearest voxel (``voxel``, null outside the image)."""
@@ -247,13 +271,22 @@ class Session:
         if not _is_ijk(ijk):
             raise PreviewError("bad_request", "value requires 'ijk' as three integers")
         grid = self._grid()
+        projection = self._projection(request)
+        if projection is not None and request.get("view") not in VIEWS:
+            raise PreviewError("bad_request", "a value in a projection needs its 'view'")
         if not all(0 <= c < n for c, n in zip(ijk, grid.shape)):
             raise PreviewError("bad_request", f"Voxel {ijk} outside image {list(grid.shape)}")
+        if projection is not None:
+            # The value the projection shows there: where the maximum of the ray is.
+            plan = self._plans()[request["view"]]
+            ijk = ray_max(volume, plan, grid, ijk, projected_slices(volume, plan, ijk[plan.slice_axis], projection[0]))
         voxel = grid.nearest(grid.to_voxel([float(c) for c in ijk])) if grid.resampled else list(ijk)
         value = volume.value_at(voxel) if voxel is not None else None
         # In mm, whatever the spatial unit of the header (as the volumes).
         mm = volume.mm_per_unit()
         reply = {"ijk": ijk, "world": [None if x is None else x * mm for x in voxel_to_world(grid.affine, ijk)], "voxel": voxel, "value": wire_value(value, value is not None and volume.stats().labels.is_labels)}
+        if projection is not None:
+            reply["projection"] = "max"
         if voxel is not None and volume.is_rgb:
             reply["rgb"] = volume.rgb_at(voxel)
         # In a label map, the size of the structure under the cursor.

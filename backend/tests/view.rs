@@ -48,6 +48,213 @@ fn oblique(dir: &std::path::Path) -> std::path::PathBuf {
     p
 }
 
+/// A float image of `dims` voxels (`size` mm each along x, 1 mm along y and
+/// z, rotated by `degrees` about z): faint noise everywhere, and 1000.5 in
+/// the voxels `bright` says are.
+fn bright(
+    dir: &std::path::Path,
+    name: &str,
+    dims: [usize; 3],
+    size: f64,
+    degrees: f64,
+    bright: impl Fn(usize, usize, usize) -> bool,
+) -> std::path::PathBuf {
+    let mut n = Nifti::new(&dims.map(|d| d as i64), 16);
+    let (c, s) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+    n.pixdim[1] = size;
+    n.srow = [[c * size, -s, 0.0, 0.0], [s * size, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let mut data = Vec::new();
+    for k in 0..dims[2] {
+        for j in 0..dims[1] {
+            for i in 0..dims[0] {
+                let v = if bright(i, j, k) { 1000.5 } else { ((i + 3 * j + 5 * k) % 7) as f32 * 0.37 };
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let p = dir.join(name);
+    std::fs::write(&p, n.file(&data)).unwrap();
+    p
+}
+
+/// The box of the signal on the grid of the views.
+fn signal(vol: &mut Volume, mode: &str) -> Option<[std::ops::Range<usize>; 3]> {
+    let grid = vol.plans(mode).unwrap()[0].grid.clone();
+    view::signal_box(vol, &grid).unwrap()
+}
+
+/// The box of the signal: what is bright, with 3 mm of room (2 voxels at
+/// least), a few bright voxels far out left aside; the labels of a
+/// segmentation, all of them; nothing for an image without signal.
+#[test]
+fn the_signal_has_a_box() {
+    let dir = tmpdir("view-signal");
+    let open = |f: &std::path::Path| Volume::open(f).unwrap();
+    let block = |i: usize, j: usize, k: usize| (20..40).contains(&i) && (10..30).contains(&j) && (15..25).contains(&k);
+    // Four bright voxels in the corners: a thousandth of the 4000 of the block.
+    let stray = |i: usize, j: usize, k: usize| matches!((i, j, k), (0, 0, 0) | (59, 49, 39) | (59, 0, 39) | (0, 49, 0));
+    let f = bright(&dir, "block.nii", [60, 50, 40], 1.0, 0.0, |i, j, k| block(i, j, k) || stray(i, j, k));
+    let mut vol = open(&f);
+    assert!(!vol.plans("neurological").unwrap()[0].grid.resampled);
+    // The same in every mode: the grid of the views is that of the voxels.
+    for mode in ["neurological", "radiological", "stored"] {
+        assert_eq!(signal(&mut vol, mode), Some([17..43, 7..33, 12..28]), "{mode}");
+    }
+    // A large image is not read whole: here one voxel in five along each
+    // axis (a thousand of its 120 000 voxels). The box still holds the
+    // signal with its room, and is at most four voxels larger on each side.
+    let mut vol = open(&bright(&dir, "clean.nii", [60, 50, 40], 1.0, 0.0, block));
+    let grid = vol.plans("stored").unwrap()[0].grid.clone();
+    let coarse = view::signal_box_reading(&mut vol, &grid, 1000).unwrap().unwrap();
+    for (found, exact) in coarse.iter().zip([17..43, 7..33, 12..28]) {
+        assert!(found.start <= exact.start && found.start + 4 >= exact.start, "{coarse:?}");
+        assert!(found.end >= exact.end && found.end <= exact.end + 4, "{coarse:?}");
+    }
+    assert_eq!(view::signal_box_reading(&mut vol, &grid, 120_000).unwrap(), Some([17..43, 7..33, 12..28]), "within the budget: every voxel");
+    // More strays than a thousandth of the signal (nine, in a line along
+    // z): they are signal too, but for the four furthest out along each axis.
+    let f = bright(&dir, "strays.nii", [60, 50, 40], 1.0, 0.0, |i, j, k| block(i, j, k) || (i == 2 && j == 3 && k < 9));
+    assert_eq!(signal(&mut open(&f), "stored"), Some([0..43, 0..33, 1..28]));
+    // Voxels of 0.5 mm along x: 6 voxels for 3 mm. Voxels of 4 mm: 2 voxels.
+    let f = bright(&dir, "fine.nii", [60, 50, 40], 0.5, 0.0, block);
+    assert_eq!(signal(&mut open(&f), "stored"), Some([14..46, 7..33, 12..28]));
+    let f = bright(&dir, "thick.nii", [60, 50, 40], 4.0, 0.0, block);
+    assert_eq!(signal(&mut open(&f), "stored"), Some([18..42, 7..33, 12..28]));
+    // The room stops at the edges of the image.
+    let f = bright(&dir, "edge.nii", [60, 50, 40], 1.0, 0.0, |i, j, k| i < 10 && j >= 40 && (15..25).contains(&k));
+    assert_eq!(signal(&mut open(&f), "stored"), Some([0..13, 37..50, 12..28]));
+    // Too few bright voxels to count (under the half percent the automatic
+    // window leaves out): the window is that of the noise, which is then
+    // the signal, everywhere.
+    let f = bright(&dir, "speck.nii", [60, 50, 40], 1.0, 0.0, |i, j, k| i < 5 && j > 47 && k == 20);
+    assert_eq!(signal(&mut open(&f), "stored"), Some([0..60, 0..50, 0..40]));
+
+    // A segmentation: its labels exactly (2 mm voxels: 2 voxels of room),
+    // down to a single voxel far from the others.
+    assert_eq!(signal(&mut open(&segmentation(&dir, &[0, 0, 2, 17, 0, 0])), "stored"), Some([14..34, 0..6, 0..5]));
+    let mut n = Nifti::new(&[30, 30, 30], 4);
+    let mut labels = vec![0i16; 27000];
+    labels[5 + 30 * (6 + 30 * 7)] = 4;
+    for k in 20..24 {
+        for j in 20..24 {
+            for i in 20..24 {
+                labels[i + 30 * (j + 30 * k)] = 9;
+            }
+        }
+    }
+    n.intent = 1002;
+    let f = dir.join("sparse.nii");
+    std::fs::write(&f, n.file(&labels.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())).unwrap();
+    assert_eq!(signal(&mut open(&f), "stored"), Some([2..27, 3..27, 4..27]));
+
+    // No signal: one value everywhere, or no label.
+    for (name, datatype, value) in [("zeros.nii", 16, 0f32), ("flat.nii", 16, 7.5)] {
+        let f = dir.join(name);
+        std::fs::write(&f, Nifti::new(&[8, 8, 8], datatype).file(&(0..512).flat_map(|_| value.to_le_bytes()).collect::<Vec<u8>>())).unwrap();
+        assert_eq!(signal(&mut open(&f), "stored"), None, "{name}");
+    }
+    let mut n = Nifti::new(&[8, 8, 8], 4);
+    n.intent = 1002;
+    let f = dir.join("unlabelled.nii");
+    std::fs::write(&f, n.file(&[0u8; 1024])).unwrap();
+    assert_eq!(signal(&mut open(&f), "stored"), None);
+
+    // The volume shown: the block is elsewhere in the second volume.
+    let mut n = Nifti::new(&[20, 20, 20, 2], 16);
+    n.pixdim[4] = 2.0;
+    let mut data = Vec::new();
+    for t in 0..2 {
+        for v in 0..8000usize {
+            let (i, j, k) = (v % 20, v / 20 % 20, v / 400);
+            let lit = if t == 0 { i < 6 && j < 6 && k < 6 } else { i >= 14 && j >= 14 && k >= 14 };
+            data.extend_from_slice(&(if lit { 500.25f32 } else { (v % 5) as f32 * 0.21 }).to_le_bytes());
+        }
+    }
+    let f = dir.join("two.nii");
+    std::fs::write(&f, n.file(&data)).unwrap();
+    let mut vol = open(&f);
+    assert_eq!(signal(&mut vol, "stored"), Some([0..9, 0..9, 0..9]));
+    assert!(vol.set_volume(1).unwrap().0);
+    assert_eq!(signal(&mut vol, "stored"), Some([11..20, 11..20, 11..20]));
+}
+
+/// An oblique image is shown on a grid along the anatomical axes, larger
+/// than it and empty in its corners. The box of the signal is found on that
+/// grid: it holds every grid point that shows signal, with the room and no
+/// more, whether the signal is a part of the image or all of it (the empty
+/// corners of the grid are then what is left out).
+#[test]
+fn the_signal_box_of_an_oblique_image() {
+    let dir = tmpdir("view-signal-oblique");
+    // The grid points that show a voxel `lit` says is: their box on the grid.
+    let hull = |vol: &Volume, lit: &dyn Fn(usize, usize, usize) -> bool| {
+        let grid = vol.plans("neurological").unwrap()[0].grid.clone();
+        assert!(grid.resampled);
+        let (mut lo, mut hi) = ([usize::MAX; 3], [0usize; 3]);
+        for z in 0..grid.shape[2] {
+            for y in 0..grid.shape[1] {
+                for x in 0..grid.shape[0] {
+                    if grid.voxel_at([x, y, z]).is_some_and(|[i, j, k]| lit(i, j, k)) {
+                        for (a, g) in [x, y, z].into_iter().enumerate() {
+                            lo[a] = lo[a].min(g);
+                            hi[a] = hi[a].max(g);
+                        }
+                    }
+                }
+            }
+        }
+        (lo, hi, grid.shape)
+    };
+    let check = |f: &std::path::Path, lit: &dyn Fn(usize, usize, usize) -> bool| {
+        let mut vol = Volume::open(f).unwrap();
+        let (lo, hi, shape) = hull(&vol, lit);
+        let found = signal(&mut vol, "neurological").expect("a box");
+        for a in 0..3 {
+            // 3 mm of room in a grid of 1 mm (a step more or less: a voxel is
+            // counted where its centre is, and shown a little further).
+            let (before, after) = (lo[a] as i64 - found[a].start as i64, found[a].end as i64 - 1 - hi[a] as i64);
+            let at_edge = (found[a].start == 0, found[a].end == shape[a]);
+            assert!((2..=4).contains(&before) || (at_edge.0 && before >= 0), "axis {a}: {found:?} around {lo:?}..{hi:?}");
+            assert!((2..=4).contains(&after) || (at_edge.1 && after >= 0), "axis {a}: {found:?} around {lo:?}..{hi:?}");
+        }
+        (found, shape)
+    };
+    // A block in the middle of the image.
+    let block = |i: usize, j: usize, k: usize| (22..38).contains(&i) && (24..36).contains(&j) && (6..14).contains(&k);
+    let f = bright(&dir, "oblique.nii", [60, 60, 20], 1.0, 30.0, block);
+    let (found, shape) = check(&f, &block);
+    assert!(shape[0] > 70 && found[0].len() < shape[0] / 2 && found[1].len() < shape[1] / 2, "{found:?} in {shape:?}");
+    // On the stored grid: the voxels themselves.
+    assert_eq!(signal(&mut Volume::open(&f).unwrap(), "stored"), Some([19..41, 21..39, 3..17]));
+    // One voxel in three read along each axis: every grid point that shows
+    // the block is still in the box, which is no more than 3 mm of room and
+    // 2 voxels skipped (and a step) larger on each side.
+    let mut vol = Volume::open(&f).unwrap();
+    let (lo, hi, _) = hull(&vol, &block);
+    let grid = vol.plans("neurological").unwrap()[0].grid.clone();
+    let coarse = view::signal_box_reading(&mut vol, &grid, 5000).unwrap().unwrap();
+    for a in 0..3 {
+        assert!(coarse[a].start <= lo[a] && coarse[a].end > hi[a], "axis {a}: {coarse:?} around {lo:?}..{hi:?}");
+        assert!(coarse[a].start + 6 >= lo[a] && coarse[a].end <= hi[a] + 7, "axis {a}: {coarse:?} around {lo:?}..{hi:?}");
+    }
+    // A disc that fills the image from side to side, as a head does: the
+    // box leaves the empty corners of the grid out.
+    let disc = |i: usize, j: usize, _k: usize| (i as f64 - 29.5).powi(2) + (j as f64 - 29.5).powi(2) < 29.0 * 29.0;
+    let f = bright(&dir, "disc.nii", [60, 60, 20], 1.0, 30.0, disc);
+    let (found, shape) = check(&f, &disc);
+    assert!(shape[0] >= 80 && found[0].len() <= 66 && found[1].len() <= 66, "{found:?} in {shape:?}");
+    // Labels on an oblique grid: the same, exactly their voxels.
+    let mut n = Nifti::new(&[40, 40, 10], 4);
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    n.srow = [[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    n.intent = 1002;
+    let labelled = |i: usize, j: usize, k: usize| (10..20).contains(&i) && (12..18).contains(&j) && (3..7).contains(&k);
+    let data: Vec<u8> = (0..16000usize).flat_map(|v| (if labelled(v % 40, v / 40 % 40, v / 1600) { 17i16 } else { 0 }).to_le_bytes()).collect();
+    let f = dir.join("oblique-labels.nii");
+    std::fs::write(&f, n.file(&data)).unwrap();
+    check(&f, &labelled);
+}
+
 #[test]
 fn readout_names_the_structure_and_its_volume() {
     let dir = tmpdir("view-readout");
@@ -174,16 +381,16 @@ fn slice_cache_keeps_the_most_recent_within_its_budget() {
     let slice = |n: usize| (Arc::new(vec![0u8; n]), 1, 1);
     let mut c = SliceCache::new(3 * (1000 + 256));
     for i in 0..3 {
-        c.put(("stored", "gray", "axial", i, 0), slice(1000));
+        c.put(("stored", "gray", "axial", i, 0, None), slice(1000));
     }
     assert_eq!(c.len(), 3);
-    assert!(c.get(&("stored", "gray", "axial", 0, 0)).is_some()); // now the most recent
-    c.put(("stored", "gray", "axial", 3, 0), slice(1000));
+    assert!(c.get(&("stored", "gray", "axial", 0, 0, None)).is_some()); // now the most recent
+    c.put(("stored", "gray", "axial", 3, 0, None), slice(1000));
     assert_eq!(c.len(), 3);
-    assert!(c.get(&("stored", "gray", "axial", 1, 0)).is_none(), "the least recent went first");
-    assert!(c.get(&("stored", "gray", "axial", 0, 0)).is_some());
-    c.put(("stored", "gray", "axial", 9, 0), slice(10_000)); // larger than the budget
-    assert!(c.get(&("stored", "gray", "axial", 9, 0)).is_none());
+    assert!(c.get(&("stored", "gray", "axial", 1, 0, None)).is_none(), "the least recent went first");
+    assert!(c.get(&("stored", "gray", "axial", 0, 0, None)).is_some());
+    c.put(("stored", "gray", "axial", 9, 0, None), slice(10_000)); // larger than the budget
+    assert!(c.get(&("stored", "gray", "axial", 9, 0, None)).is_none());
     c.clear();
     assert!(c.is_empty());
 }
@@ -239,7 +446,7 @@ fn loading_reports_its_progress() {
 #[test]
 fn slice_cache_replaces_and_refuses_without_losing_others() {
     let slice = |n: usize| (Arc::new(vec![0u8; n]), 1, 1);
-    let key = |i| ("stored", "gray", "axial", i, 0);
+    let key = |i| ("stored", "gray", "axial", i, 0, None);
     let mut c = SliceCache::new(3 * (1000 + 256));
     c.put(key(0), slice(1000));
     c.put(key(1), slice(1000));

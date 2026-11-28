@@ -32,7 +32,7 @@ pub fn encode(pic: &Picture, at: Rect, caps: &Caps, id: u32) -> Vec<u8> {
         Graphics::Kitty => kitty::transmit(&png(), id, at.w, at.h),
         Graphics::Iterm2 => vec![iterm2::inline(&png(), at.w, at.h)],
         Graphics::Sixel => vec![sixel::encode(pic, caps.registers)],
-        Graphics::Blocks | Graphics::Ascii => return Vec::new(),
+        Graphics::Octants | Graphics::Blocks | Graphics::Ascii => return Vec::new(),
     };
     let mut out = b"\x1b7".to_vec();
     for s in &sequences {

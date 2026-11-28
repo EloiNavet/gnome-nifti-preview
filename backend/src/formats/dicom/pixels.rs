@@ -214,9 +214,8 @@ impl PixelDesc {
             bail!("unsupported_format", "Colour DICOM images of {bits_allocated} bits are not supported");
         }
         let palette = if photometric == Photometric::Palette && spp == 1 {
-            let lut = |d: tags::Tag, data: tags::Tag, segmented: tags::Tag| {
-                Lut::read(set, d, data).or_else(|| Lut::read_segmented(set, d, segmented))
-            };
+            let lut =
+                |d: tags::Tag, data: tags::Tag, segmented: tags::Tag| Lut::read(set, d, data).or_else(|| Lut::read_segmented(set, d, segmented));
             match (
                 lut(tags::RED_DESCRIPTOR, tags::RED_DATA, tags::SEGMENTED_RED_DATA),
                 lut(tags::GREEN_DESCRIPTOR, tags::GREEN_DATA, tags::tag(0x0028, 0x1222)),
@@ -228,10 +227,7 @@ impl PixelDesc {
         } else {
             None
         };
-        let modality_lut = set
-            .item(tags::MODALITY_LUT_SEQUENCE)
-            .and_then(|lut| Lut::read(lut, tags::LUT_DESCRIPTOR, tags::LUT_DATA))
-            .map(Arc::new);
+        let modality_lut = set.item(tags::MODALITY_LUT_SEQUENCE).and_then(|lut| Lut::read(lut, tags::LUT_DESCRIPTOR, tags::LUT_DATA)).map(Arc::new);
         Ok(PixelDesc {
             rows: rows as usize,
             cols: cols as usize,
@@ -255,11 +251,8 @@ impl PixelDesc {
 
     /// Bits of one native frame (YBR_FULL_422 stores two samples per pixel).
     pub fn frame_bits(&self) -> u64 {
-        let samples = if self.photometric == Photometric::YbrFull422 && self.spp == 3 {
-            self.pixels() as u64 * 2
-        } else {
-            (self.pixels() * self.spp) as u64
-        };
+        let samples =
+            if self.photometric == Photometric::YbrFull422 && self.spp == 3 { self.pixels() as u64 * 2 } else { (self.pixels() * self.spp) as u64 };
         samples * self.bits_allocated as u64
     }
 
@@ -336,10 +329,14 @@ pub fn native_frame(d: &PixelDesc, bytes: &[u8], bit_offset: u64, big_endian: bo
             if bytes.len() < need {
                 return Err(short());
             }
-            Samples::Int((0..n as u64).map(|i| {
-                let b = bit_offset + i;
-                ((bytes[(b / 8) as usize] >> (b % 8)) & 1) as u32
-            }).collect())
+            Samples::Int(
+                (0..n as u64)
+                    .map(|i| {
+                        let b = bit_offset + i;
+                        ((bytes[(b / 8) as usize] >> (b % 8)) & 1) as u32
+                    })
+                    .collect(),
+            )
         }
         8 if d.photometric == Photometric::YbrFull422 && d.spp == 3 => {
             // Y1 Y2 Cb Cr for each pair of pixels of a row.
@@ -368,9 +365,12 @@ pub fn native_frame(d: &PixelDesc, bytes: &[u8], bit_offset: u64, big_endian: bo
             if bytes.len() < n * d.spp * 2 {
                 return Err(short());
             }
-            Samples::Int(bytes[..n * d.spp * 2].chunks_exact(2).map(|c| {
-                (if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }) as u32
-            }).collect())
+            Samples::Int(
+                bytes[..n * d.spp * 2]
+                    .chunks_exact(2)
+                    .map(|c| (if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }) as u32)
+                    .collect(),
+            )
         }
         32 => {
             if bytes.len() < n * d.spp * 4 {
@@ -378,18 +378,35 @@ pub fn native_frame(d: &PixelDesc, bytes: &[u8], bit_offset: u64, big_endian: bo
             }
             let words = bytes[..n * d.spp * 4].chunks_exact(4).map(|c| {
                 let a = [c[0], c[1], c[2], c[3]];
-                if big_endian { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) }
+                if big_endian {
+                    u32::from_be_bytes(a)
+                } else {
+                    u32::from_le_bytes(a)
+                }
             });
-            if d.float { Samples::F32(words.map(f32::from_bits).collect()) } else { Samples::Int(words.collect()) }
+            if d.float {
+                Samples::F32(words.map(f32::from_bits).collect())
+            } else {
+                Samples::Int(words.collect())
+            }
         }
         64 => {
             if bytes.len() < n * 8 {
                 return Err(short());
             }
-            Samples::F64(bytes[..n * 8].chunks_exact(8).map(|c| {
-                let a: [u8; 8] = c.try_into().unwrap();
-                if big_endian { f64::from_be_bytes(a) } else { f64::from_le_bytes(a) }
-            }).collect())
+            Samples::F64(
+                bytes[..n * 8]
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let a: [u8; 8] = c.try_into().unwrap();
+                        if big_endian {
+                            f64::from_be_bytes(a)
+                        } else {
+                            f64::from_le_bytes(a)
+                        }
+                    })
+                    .collect(),
+            )
         }
         b => bail!("unsupported_datatype", "DICOM images of {b} bits allocated are not supported"),
     };
@@ -444,7 +461,11 @@ pub fn store(d: &PixelDesc, frame: &Frame, st: Store, out: &mut [u8]) -> Result<
         if let Some(p) = &d.palette {
             let to8 = |l: &Lut, v: i64| -> u8 {
                 let x = l.at(v);
-                if l.bits > 8 { (x >> (l.bits - 8)) as u8 } else { x as u8 }
+                if l.bits > 8 {
+                    (x >> (l.bits - 8)) as u8
+                } else {
+                    x as u8
+                }
             };
             let idx: Vec<i64> = match &frame.samples {
                 Samples::Int(v) => v.iter().map(|&r| value(r)).collect(),
@@ -512,19 +533,28 @@ pub fn store(d: &PixelDesc, frame: &Frame, st: Store, out: &mut [u8]) -> Result<
             let lut = d.modality_lut.as_deref();
             write_all!(v.iter().map(|&r| {
                 let x = value(r);
-                Num::I(match lut { Some(l) => l.at(x) as i64, None => x })
+                Num::I(match lut {
+                    Some(l) => l.at(x) as i64,
+                    None => x,
+                })
             }))
         }
         Samples::Clamped(v) => {
             let lut = d.modality_lut.as_deref();
             write_all!(v.iter().map(|&r| {
                 let x = r.min(mask) as i64;
-                Num::I(match lut { Some(l) => l.at(x) as i64, None => x })
+                Num::I(match lut {
+                    Some(l) => l.at(x) as i64,
+                    None => x,
+                })
             }))
         }
         Samples::Signed(v) => {
             let lut = d.modality_lut.as_deref();
-            write_all!(v.iter().map(|&x| Num::I(match lut { Some(l) => l.at(x as i64) as i64, None => x as i64 })))
+            write_all!(v.iter().map(|&x| Num::I(match lut {
+                Some(l) => l.at(x as i64) as i64,
+                None => x as i64,
+            })))
         }
         Samples::F32(v) => write_all!(v.iter().map(|&x| Num::F(x as f64))),
         Samples::F64(v) => write_all!(v.iter().map(|&x| Num::F(x))),
@@ -574,11 +604,7 @@ fn write_value(st: Store, v: Num, out: &mut [u8]) {
 
 /// Full-range YCbCr (ITU-R BT.601, JPEG) to RGB.
 pub fn ybr_to_rgb(y: f64, cb: f64, cr: f64) -> [f64; 3] {
-    [
-        y + 1.402 * (cr - 128.0),
-        y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0),
-        y + 1.772 * (cb - 128.0),
-    ]
+    [y + 1.402 * (cr - 128.0), y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0), y + 1.772 * (cb - 128.0)]
 }
 
 #[cfg(test)]

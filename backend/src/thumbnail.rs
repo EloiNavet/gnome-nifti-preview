@@ -118,12 +118,7 @@ pub fn render(vol: &mut Volume, opts: &Options) -> Result<Picture> {
     if vol.data_compressed() || vol.header.layout.decoder.is_some() {
         let estimate = vol.bytes_to_read();
         if estimate > opts.max_file_bytes {
-            bail!(
-                "too_large",
-                "No thumbnail: about {} MB of compressed data to read (limit {} MB).",
-                estimate >> 20,
-                opts.max_file_bytes >> 20
-            );
+            bail!("too_large", "No thumbnail: about {} MB of compressed data to read (limit {} MB).", estimate >> 20, opts.max_file_bytes >> 20);
         }
     }
     vol.set_percentiles(opts.percentiles.0, opts.percentiles.1)?;

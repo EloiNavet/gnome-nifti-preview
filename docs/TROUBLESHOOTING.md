@@ -93,9 +93,14 @@ in a terminal.
 | C | Recenter |
 | Shift + scroll over a view, comma / period | 4D: previous / next volume |
 | Home / End | 4D: first / last volume |
+| P (or the button beside the slider) | 4D: play the volumes, five a second, from the last back to the first; P again stops |
 | [ / ] | DICOM: previous / next series of the folder or DICOMDIR |
 | Right-drag on a view | Window: right = wider, up = brighter (grey levels only) |
 | Double right-click | Automatic window again |
+| Ctrl + scroll over a view, + / - | Zoom the three views in / out (around the pointer; the keys around what they show) |
+| Middle-drag or Ctrl + drag on a view | Move what the zoomed views show |
+| Double click, = | The whole image again |
+| Shift + M (or the toolbar's Slices / MIP button), < / > | Maximum intensity projection of each view / a thinner, thicker slab about the cursor |
 | V | Next view for Page Up / Page Down (keyboard only; the view's title is highlighted) |
 | F | Fullscreen |
 | ← → ↑ ↓ | Previous / next file in Files |

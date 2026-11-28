@@ -239,7 +239,15 @@ impl Plan {
     /// The bytes of a source (from its file, or its inflated data set).
     /// `partial`: native pixel data cut by the end of a truncated file are
     /// read up to it, the rest as zeros (counted in `missing`).
-    fn bytes_at(&self, src: &Source, slot_source: usize, files: &mut std::collections::HashMap<usize, File>, pos: u64, len: usize, partial: bool) -> Result<Vec<u8>> {
+    fn bytes_at(
+        &self,
+        src: &Source,
+        slot_source: usize,
+        files: &mut std::collections::HashMap<usize, File>,
+        pos: u64,
+        len: usize,
+        partial: bool,
+    ) -> Result<Vec<u8>> {
         let end = pos.checked_add(len as u64).ok_or_else(truncated)?;
         let size = match &src.inflated {
             Some(mem) => mem.len() as u64,
@@ -304,15 +312,24 @@ impl Plan {
     }
 }
 
+/// Refuses a compressed frame of `w` × `h` pixels when the header gives
+/// another size (`expect`: columns, rows). The decoders call it on the size
+/// their stream declares, before they decode anything: a few hundred bytes
+/// may declare a frame of hundreds of millions of pixels.
+pub(crate) fn frame_size(expect: Option<(usize, usize)>, w: usize, h: usize) -> Result<()> {
+    match expect {
+        Some((cols, rows)) if (w, h) != (cols, rows) => {
+            bail!("corrupt_data", "A compressed DICOM frame is {w} × {h}, the header says {cols} × {rows}.")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One encapsulated frame.
 fn decode_compressed(src: &Source, data: &[u8]) -> Result<Frame> {
     let d = &src.desc;
-    let check = |w: usize, h: usize| -> Result<()> {
-        if w != d.cols || h != d.rows {
-            bail!("corrupt_data", "A compressed DICOM frame is {w} × {h}, the header says {} × {}.", d.cols, d.rows);
-        }
-        Ok(())
-    };
+    let size = Some((d.cols, d.rows));
+    let check = |w: usize, h: usize| frame_size(size, w, h);
     let ybr_photometric = matches!(d.photometric, Photometric::YbrFull | Photometric::YbrFull422);
     let samples_from = |v: Vec<u16>, components: usize, lossy: bool| -> Result<Samples> {
         if components != d.spp {
@@ -337,19 +354,23 @@ fn decode_compressed(src: &Source, data: &[u8]) -> Result<Frame> {
         }
         Codec::Rle => rle::decode(d, data),
         Codec::Jpeg => {
-            let j = jpeg::decode(data)?;
+            let j = jpeg::decode_sized(data, size)?;
             check(j.width, j.height)?;
             // RGB: converted only when the JPEG says it holds YCbCr (JFIF, Adobe).
-            let colour = if j.components == 3 && (ybr_photometric || (d.photometric == Photometric::Rgb && j.declares_ycbcr())) { Colour::Ybr } else { Colour::Rgb };
+            let colour = if j.components == 3 && (ybr_photometric || (d.photometric == Photometric::Rgb && j.declares_ycbcr())) {
+                Colour::Ybr
+            } else {
+                Colour::Rgb
+            };
             Ok(Frame { samples: samples_from(j.samples, j.components, !j.lossless)?, colour })
         }
         Codec::JpegLs => {
-            let j = jpegls::decode(data)?;
+            let j = jpegls::decode_sized(data, size)?;
             check(j.width, j.height)?;
             Ok(Frame { samples: samples_from(j.samples, j.components, false)?, colour: if ybr_photometric { Colour::Ybr } else { Colour::Rgb } })
         }
         Codec::J2k => {
-            let j = j2k::decode(data)?;
+            let j = j2k::decode_sized(data, size)?;
             check(j.width, j.height)?;
             if j.components != d.spp {
                 bail!("corrupt_data", "A compressed DICOM frame has {} components, the header says {}.", j.components, d.spp);
@@ -362,7 +383,13 @@ fn decode_compressed(src: &Source, data: &[u8]) -> Result<Frame> {
 }
 
 /// The fragments of each frame of encapsulated pixel data.
-fn frame_fragments(file: Option<&File>, inflated: Option<&[u8]>, enc: &parse::Encapsulated, frames: usize, set: &DataSet) -> Result<Vec<std::ops::Range<usize>>> {
+fn frame_fragments(
+    file: Option<&File>,
+    inflated: Option<&[u8]>,
+    enc: &parse::Encapsulated,
+    frames: usize,
+    set: &DataSet,
+) -> Result<Vec<std::ops::Range<usize>>> {
     let n = enc.fragments.len();
     if n == 0 {
         bail!("corrupt_data", "DICOM pixel data hold no fragment");
@@ -573,15 +600,10 @@ fn build(members: Vec<(PathBuf, Parsed)>, clicked: Option<usize>, cat: Option<Ar
     let before = frames.len();
     let kept: Vec<FrameGeo> = frames
         .into_iter()
-        .filter(|f| {
-            tile_dims(&sources[f.source]) == dims && sources[f.source].desc.is_colour() == colour && same_orientation(f) && same_spacing(f)
-        })
+        .filter(|f| tile_dims(&sources[f.source]) == dims && sources[f.source].desc.is_colour() == colour && same_orientation(f) && same_spacing(f))
         .collect();
     if kept.len() < before {
-        warnings.push(format!(
-            "{} images of the series have another size, pixel spacing or orientation and are not shown.",
-            before - kept.len()
-        ));
+        warnings.push(format!("{} images of the series have another size, pixel spacing or orientation and are not shown.", before - kept.len()));
     }
     let asm = series::assemble(&kept);
     warnings.extend(asm.warnings.iter().cloned());
@@ -610,13 +632,8 @@ fn build(members: Vec<(PathBuf, Parsed)>, clicked: Option<usize>, cat: Option<Ar
     // Where the file opened lies: its slice and volume (a single image), or
     // its volume (a file per volume), else the middle of the first volume.
     let (rows, cols) = dims;
-    let here: Vec<usize> = asm
-        .slots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_some_and(|i| kept[i].source == ref_frame.source))
-        .map(|(p, _)| p)
-        .collect();
+    let here: Vec<usize> =
+        asm.slots.iter().enumerate().filter(|(_, s)| s.is_some_and(|i| kept[i].source == ref_frame.source)).map(|(p, _)| p).collect();
     let volumes: std::collections::BTreeSet<usize> = here.iter().map(|p| p / asm.nz).collect();
     let located = match (here.as_slice(), volumes.len()) {
         ([p], _) => Some(([cols / 2, rows / 2, p % asm.nz], p / asm.nz)),
@@ -631,9 +648,12 @@ fn build(members: Vec<(PathBuf, Parsed)>, clicked: Option<usize>, cat: Option<Ar
     if asm.nt > 1 {
         shape.push(asm.nt);
         let tr = if asm.oriented {
-            ref_set
-                .number(tags::REPETITION_TIME)
-                .or_else(|| ref_set.item(tags::SHARED_FUNCTIONAL_GROUPS).and_then(|s| s.item(tags::MR_TIMING_SEQUENCE)).and_then(|m| m.number(tags::REPETITION_TIME)))
+            ref_set.number(tags::REPETITION_TIME).or_else(|| {
+                ref_set
+                    .item(tags::SHARED_FUNCTIONAL_GROUPS)
+                    .and_then(|s| s.item(tags::MR_TIMING_SEQUENCE))
+                    .and_then(|m| m.number(tags::REPETITION_TIME))
+            })
         } else {
             ref_set.number(tags::FRAME_TIME)
         };
@@ -643,7 +663,17 @@ fn build(members: Vec<(PathBuf, Parsed)>, clicked: Option<usize>, cat: Option<Ar
     }
     let ref_desc = ref_source.desc.clone();
     let reference_slot = located.map(|(v, t)| v[2] + asm.nz * t);
-    let plan = Plan { sources, slots, rows, cols, dtype, rescale_each, reference: reference_slot, failures: Default::default(), missing: Default::default() };
+    let plan = Plan {
+        sources,
+        slots,
+        rows,
+        cols,
+        dtype,
+        rescale_each,
+        reference: reference_slot,
+        failures: Default::default(),
+        missing: Default::default(),
+    };
     let mut layout = DataLayout::canonical(0);
     layout.decoder = Some(Decoder(Arc::new(plan)));
     let syntax = &members[reference].1.syntax;
@@ -656,9 +686,9 @@ fn build(members: Vec<(PathBuf, Parsed)>, clicked: Option<usize>, cat: Option<Ar
     if window.is_none() && !colour {
         match series::voi_lut_of(ref_set) {
             Some(series::VoiLut::Window(low, high)) => window = Some((low, high)),
-            Some(series::VoiLut::Curve) => warnings.push(
-                "The file's VOI LUT is a curve, which is not applied: the window shown is computed from the image.".to_string(),
-            ),
+            Some(series::VoiLut::Curve) => {
+                warnings.push("The file's VOI LUT is a curve, which is not applied: the window shown is computed from the image.".to_string())
+            }
             None => {}
         }
     }
@@ -734,10 +764,13 @@ fn fields(set: &DataSet, syntax: &Syntax, d: &PixelDesc, files: usize, shape: &[
     };
     push("Series", series);
     push("Protocol", text(tags::PROTOCOL_NAME));
-    let sequence = [text(tags::SEQUENCE_NAME), text(tags::SCANNING_SEQUENCE)].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    let sequence =
+        [text(tags::SEQUENCE_NAME), text(tags::SCANNING_SEQUENCE)].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
     push("Sequence", sequence);
     let mut timing = Vec::new();
-    for (t, name, unit) in [(tags::REPETITION_TIME, "TR", " ms"), (tags::ECHO_TIME, "TE", " ms"), (tags::INVERSION_TIME, "TI", " ms"), (tags::FLIP_ANGLE, "flip", "°")] {
+    for (t, name, unit) in
+        [(tags::REPETITION_TIME, "TR", " ms"), (tags::ECHO_TIME, "TE", " ms"), (tags::INVERSION_TIME, "TI", " ms"), (tags::FLIP_ANGLE, "flip", "°")]
+    {
         if let Some(v) = set.number(t) {
             timing.push(format!("{name} {}{unit}", number(v)));
         }
@@ -758,7 +791,8 @@ fn fields(set: &DataSet, syntax: &Syntax, d: &PixelDesc, files: usize, shape: &[
     if let Some(t) = set.number(tags::SLICE_THICKNESS) {
         push("Slice thickness", format!("{} mm", number(t)));
     }
-    let study = [text(tags::STUDY_DESCRIPTION), date(&text(tags::STUDY_DATE))].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    let study =
+        [text(tags::STUDY_DESCRIPTION), date(&text(tags::STUDY_DATE))].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
     push("Study", study);
     let frames = if d.frames > 1 { format!(", {} frames", d.frames) } else { String::new() };
     let made_of = if files > 1 { format!("{files} files") } else { format!("1 file{frames}") };

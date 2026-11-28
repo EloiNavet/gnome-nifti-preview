@@ -50,3 +50,6 @@ def test_make_fixtures(tmp_path, capsys):
     assert main(["make-fixtures", str(tmp_path), "--small"]) == 0
     files = capsys.readouterr().out.split()
     assert any(f.endswith("sub 001 with spaces.nii") for f in files) or "spaces.nii" in " ".join(files)
+    # What a BIDS dataset keeps beside its images: a sidecar and a label table.
+    assert json.loads((tmp_path / "sub-001_bold.json").read_text())["RepetitionTime"] == 2.0
+    assert (tmp_path / "sub-001_dseg.tsv").read_text().splitlines()[0].split("\t")[:2] == ["index", "name"]

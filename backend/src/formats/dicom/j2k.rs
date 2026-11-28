@@ -16,13 +16,19 @@ pub struct Decoded {
     pub samples: Vec<i32>,
 }
 
+pub fn decode(data: &[u8]) -> Result<Decoded> {
+    decode_sized(data, None)
+}
+
 #[cfg(not(feature = "openjpeg"))]
-pub fn decode(_data: &[u8]) -> Result<Decoded> {
+pub fn decode_sized(_data: &[u8], _size: Option<(usize, usize)>) -> Result<Decoded> {
     crate::error::bail!("unsupported_format", "JPEG 2000 is not supported by this build of the backend (built without OpenJPEG)")
 }
 
+/// As [`decode`], refusing from the codestream's header an image whose
+/// first component is not `size` (columns, rows) samples.
 #[cfg(feature = "openjpeg")]
-pub fn decode(data: &[u8]) -> Result<Decoded> {
+pub fn decode_sized(data: &[u8], size: Option<(usize, usize)>) -> Result<Decoded> {
     use crate::error::{bail, PreviewError};
     use openjpeg_sys as opj;
     use std::ffi::c_void;
@@ -65,8 +71,8 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
         1
     }
 
-    /// Largest image decoded (samples).
-    const MAX_SAMPLES: u64 = 1 << 28;
+    /// Largest image decoded (samples; 4 M in the fuzzing build, as JPEG).
+    const MAX_SAMPLES: u64 = if cfg!(fuzzing) { 1 << 22 } else { 1 << 28 };
     let fail = |what: &str| PreviewError::new("corrupt_data", format!("JPEG 2000 data could not be decoded: {what}."));
     let jp2 = data.len() >= 12 && data[4..8] == *b"jP  ";
     if !(jp2 || (data.len() >= 4 && data[0] == 0xFF && data[1] == 0x4F)) {
@@ -101,7 +107,8 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
     }
 
     // SAFETY: plain calls into OpenJPEG on objects created here and freed by
-    // the guards above; the stream reads `input`, which outlives them.
+    // the guards above; the stream reads `input`, which outlives them. The
+    // image's `comps` holds `numcomps` components once its header is read.
     unsafe {
         let codec = opj::opj_create_decompress(format);
         if codec.is_null() {
@@ -132,6 +139,13 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
         let (w, h) = (img.x1.saturating_sub(img.x0) as u64, img.y1.saturating_sub(img.y0) as u64);
         if nc == 0 || nc > 4 || w == 0 || h == 0 {
             return Err(fail("bad image size"));
+        }
+        // The first component's size, as decoding will give it (a
+        // component subsampled by dx covers ceil(x1 / dx) − ceil(x0 / dx)).
+        if !img.comps.is_null() {
+            let c = &*img.comps;
+            let along = |a: u32, b: u32, d: u32| if d == 0 { 0 } else { b.div_ceil(d) as usize - a.div_ceil(d) as usize };
+            super::frame_size(size, along(img.x0, img.x1, c.dx), along(img.y0, img.y1, c.dy))?;
         }
         if w * h * nc as u64 > MAX_SAMPLES {
             bail!("too_large", "JPEG 2000 image too large ({w} × {h})");
@@ -193,13 +207,8 @@ mod tests {
         let pclr = bx(b"pclr", &[&4u16.to_be_bytes()[..], &[3, 7, 7, 7], &entries].concat());
         let cmap = bx(b"cmap", &[0u8, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2]);
         let jp2h = bx(b"jp2h", &[ihdr, colr, pclr, cmap].concat());
-        let file = [
-            &[0u8, 0, 0, 12, b'j', b'P', b' ', b' ', 13, 10, 0x87, 10][..],
-            &bx(b"ftyp", b"jp2 \0\0\0\0jp2 "),
-            &jp2h,
-            &bx(b"jp2c", code),
-        ]
-        .concat();
+        let file =
+            [&[0u8, 0, 0, 12, b'j', b'P', b' ', b' ', 13, 10, 0x87, 10][..], &bx(b"ftyp", b"jp2 \0\0\0\0jp2 "), &jp2h, &bx(b"jp2c", code)].concat();
         let d = super::decode(&file).unwrap();
         assert_eq!((d.width, d.height, d.components), (64, 64, 3));
         assert_eq!(d.samples.len(), 64 * 64 * 3);
@@ -216,5 +225,13 @@ mod tests {
             flipped[i] ^= 0x33;
         }
         let _ = super::decode(&flipped);
+    }
+
+    #[test]
+    fn an_image_of_another_size_is_refused_from_its_header() {
+        let data = include_bytes!("testdata/ramp16.j2k");
+        assert!(super::decode_sized(data, Some((64, 64))).is_ok());
+        let e = super::decode_sized(data, Some((64, 63))).err().unwrap();
+        assert!(e.code == "corrupt_data" && e.message.contains("64 × 64, the header says 64 × 63"), "{e}");
     }
 }

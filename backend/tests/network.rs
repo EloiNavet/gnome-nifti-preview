@@ -141,3 +141,24 @@ fn no_thumbnail_unless_asked() {
     let opts = gnome_nifti_preview::thumbnail::Options { network: true, ..Default::default() };
     assert!(gnome_nifti_preview::thumbnail::render(&mut v, &opts).is_ok());
 }
+
+/// Over the network a sidecar is read only beside the image: the folders
+/// of a BIDS dataset are not listed (the root of a large one would take
+/// seconds), so a sidecar shared from above is not seen.
+#[test]
+fn only_the_images_own_sidecar_is_read() {
+    remote();
+    let dir = tmpdir("network-bids");
+    let anat = dir.join("ds/sub-01/anat");
+    std::fs::create_dir_all(&anat).unwrap();
+    std::fs::write(dir.join("ds/dataset_description.json"), "{}").unwrap();
+    std::fs::write(dir.join("ds/T1w.json"), r#"{"RepetitionTime": 2.3}"#).unwrap();
+    std::fs::write(anat.join("sub-01_T1w.json"), r#"{"MagneticFieldStrength": 3}"#).unwrap();
+    let f = anat.join("sub-01_T1w.nii");
+    std::fs::write(&f, Nifti::new(&[4, 4, 4], 2).file(&[1u8; 64])).unwrap();
+    let vol = Volume::open(&f).unwrap();
+    assert!(vol.storage.network);
+    assert_eq!(vol.beside.rows, [("Field".to_string(), "3 T".to_string())]);
+    // (Locally, the root's would be read too: `tests/bids.rs`.)
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -31,6 +31,10 @@ pub const MODES: [&str; 3] = ["neurological", "radiological", "stored"];
 pub const RESAMPLE_ABOVE_DEGREES: f64 = 1.0;
 /// Resampled slices may always have this many pixels (see `Grid::world`).
 pub const RESAMPLED_SLICE_PIXELS: usize = 1 << 20;
+/// Points a resampled grid may have whatever the image (128³), and no more
+/// than 64 for each voxel of a larger one: a maximum projection reads them
+/// all. (A thick-slice oblique scan, 0.45 × 0.45 × 6 mm, needs about 30.)
+pub const RESAMPLED_GRID_POINTS: usize = 1 << 21;
 
 const LETTERS: [(&str, &str); 3] = [("L", "R"), ("P", "A"), ("I", "S")];
 
@@ -175,15 +179,7 @@ fn inside(x: f64, n: usize) -> Option<f64> {
 impl Grid {
     /// The stored voxel grid.
     pub fn voxel(affine: &Mat4, shape3: [usize; 3]) -> Grid {
-        Grid {
-            shape: shape3,
-            affine: *affine,
-            resampled: false,
-            steps: [1; 3],
-            voxel_shape: shape3,
-            inv: [[0.0; 3]; 3],
-            t: [0.0; 3],
-        }
+        Grid { shape: shape3, affine: *affine, resampled: false, steps: [1; 3], voxel_shape: shape3, inv: [[0.0; 3]; 3], t: [0.0; 3] }
     }
 
     /// A grid aligned with the world axes covering the image (the centres of
@@ -192,18 +188,17 @@ impl Grid {
     /// None for images that are flat (a dimension of 1) or degenerate.
     ///
     /// Slices have at most 16 times the pixels of the largest stored slice
-    /// (and at least 1 Mpixel): a tiny file with a degenerate affine cannot
-    /// ask for huge slices.
+    /// (and at least 1 Mpixel), and the grid 64 points for each voxel (and
+    /// at least 128³): a tiny file with a degenerate affine cannot ask for
+    /// huge slices, nor for a grid that a maximum projection takes minutes
+    /// to read.
     pub fn world(affine: &Mat4, shape3: [usize; 3]) -> Option<Grid> {
         if shape3.iter().any(|&n| n < 2) {
             return None;
         }
         let w2v = ras_axes(affine)?;
-        let m: M3 = [
-            [affine[0][0], affine[0][1], affine[0][2]],
-            [affine[1][0], affine[1][1], affine[1][2]],
-            [affine[2][0], affine[2][1], affine[2][2]],
-        ];
+        let m: M3 =
+            [[affine[0][0], affine[0][1], affine[0][2]], [affine[1][0], affine[1][1], affine[1][2]], [affine[2][0], affine[2][1], affine[2][2]]];
         let inv = inv3(&m)?;
         let sizes = [norm(column(affine, 0)), norm(column(affine, 1)), norm(column(affine, 2))];
         let mut spacing = sizes[0].min(sizes[1]).min(sizes[2]);
@@ -221,6 +216,7 @@ impl Grid {
         let mut stored = shape3;
         stored.sort_unstable();
         let budget = MAX_SLICE_PIXELS.min(stored[2].saturating_mul(stored[1]).saturating_mul(16).max(RESAMPLED_SLICE_PIXELS));
+        let points_budget = (stored[2] as f64 * stored[1] as f64 * stored[0] as f64 * 64.0).max(RESAMPLED_GRID_POINTS as f64);
         let shape = loop {
             let mut shape = [0usize; 3];
             for r in 0..3 {
@@ -233,10 +229,11 @@ impl Grid {
             let mut d = shape;
             d.sort_unstable();
             let (a, b) = (d[2], d[1]);
-            if a <= MAX_SLICE_SIDE && a * b <= budget {
+            let points = a as f64 * b as f64 * d[0] as f64;
+            if a <= MAX_SLICE_SIDE && a * b <= budget && points <= points_budget {
                 break shape;
             }
-            let f = (a as f64 / MAX_SLICE_SIDE as f64).max((a as f64 * b as f64 / budget as f64).sqrt());
+            let f = (a as f64 / MAX_SLICE_SIDE as f64).max((a as f64 * b as f64 / budget as f64).sqrt()).max((points / points_budget).cbrt());
             spacing *= f * 1.001;
         };
         let mut g = [[0.0; 4]; 4];
@@ -247,15 +244,7 @@ impl Grid {
             steps[r] = ((sizes[w2v[r].0] / spacing + 0.5).floor() as usize).max(1);
         }
         g[3][3] = 1.0;
-        Some(Grid {
-            shape,
-            affine: g,
-            resampled: true,
-            steps,
-            voxel_shape: shape3,
-            inv,
-            t: [affine[0][3], affine[1][3], affine[2][3]],
-        })
+        Some(Grid { shape, affine: g, resampled: true, steps, voxel_shape: shape3, inv, t: [affine[0][3], affine[1][3], affine[2][3]] })
     }
 
     pub fn center(&self) -> [usize; 3] {
@@ -270,11 +259,7 @@ impl Grid {
             return g;
         }
         let a = &self.affine;
-        let d = [
-            (a[0][3] + a[0][0] * g[0]) - self.t[0],
-            (a[1][3] + a[1][1] * g[1]) - self.t[1],
-            (a[2][3] + a[2][2] * g[2]) - self.t[2],
-        ];
+        let d = [(a[0][3] + a[0][0] * g[0]) - self.t[0], (a[1][3] + a[1][1] * g[1]) - self.t[1], (a[2][3] + a[2][2] * g[2]) - self.t[2]];
         let m = &self.inv;
         [
             m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
@@ -375,6 +360,37 @@ pub fn axis_codes(affine: &Mat4) -> String {
     (0..3).map(|i| direction_letter(column(affine, i))).collect()
 }
 
+/// How far apart two affines of one image are: its qform and its sform.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gap {
+    /// The anatomical direction of each voxel axis by each affine ("RAS").
+    pub codes: (String, String),
+    /// One is the mirror image of the other (determinants of opposite signs).
+    pub mirrored: bool,
+    /// The largest angle between the same voxel axis in both, in degrees
+    /// (0 for an axis either affine gives no direction).
+    pub degrees: f64,
+    /// The distance between their origins, in the unit of the affines.
+    pub origin: f64,
+}
+
+pub fn gap(a: &Mat4, b: &Mat4) -> Gap {
+    let det = |m: &Mat4| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let mut degrees = 0f64;
+    for c in 0..3 {
+        let (u, v) = (column(a, c), column(b, c));
+        let cos = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (norm(u) * norm(v));
+        if cos.is_finite() {
+            degrees = degrees.max(cos.clamp(-1.0, 1.0).acos().to_degrees());
+        }
+    }
+    let d = [a[0][3] - b[0][3], a[1][3] - b[1][3], a[2][3] - b[2][3]];
+    Gap { codes: (axis_codes(a), axis_codes(b)), mirrored: det(a) * det(b) < 0.0, degrees, origin: norm(d) }
+}
+
 /// nibabel.affines.obliquity, largest angle in degrees (NaN if undefined).
 pub fn obliquity_degrees(affine: &Mat4) -> f64 {
     let vs = [norm(column(affine, 0)), norm(column(affine, 1)), norm(column(affine, 2))];
@@ -391,6 +407,34 @@ pub fn obliquity_degrees(affine: &Mat4) -> f64 {
         worst = worst.max(angle);
     }
     worst.to_degrees()
+}
+
+/// From world coordinates back to the voxel coordinates of an image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToVoxel {
+    inv: M3,
+    t: [f64; 3],
+}
+
+impl ToVoxel {
+    /// None for an affine that cannot be inverted (a flat or degenerate one).
+    pub fn of(affine: &Mat4) -> Option<ToVoxel> {
+        let m: M3 =
+            [[affine[0][0], affine[0][1], affine[0][2]], [affine[1][0], affine[1][1], affine[1][2]], [affine[2][0], affine[2][1], affine[2][2]]];
+        Some(ToVoxel { inv: inv3(&m)?, t: [affine[0][3], affine[1][3], affine[2][3]] })
+    }
+
+    /// The voxel coordinates (not rounded, not bounded) of world point `w`.
+    #[inline(always)]
+    pub fn at(&self, w: [f64; 3]) -> [f64; 3] {
+        let d = [w[0] - self.t[0], w[1] - self.t[1], w[2] - self.t[2]];
+        let m = &self.inv;
+        [
+            m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
+            m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
+            m[2][0] * d[0] + m[2][1] * d[1] + m[2][2] * d[2],
+        ]
+    }
 }
 
 pub fn voxel_to_world(affine: &Mat4, ijk: [f64; 3]) -> [f64; 3] {
@@ -682,12 +726,7 @@ mod tests {
     #[test]
     fn world_grid_within_slice_limits_and_consistent() {
         let t = 30f64.to_radians();
-        let a = [
-            [0.01 * t.cos(), -t.sin(), 0.0, 5.0],
-            [0.01 * t.sin(), t.cos(), 0.0, -7.0],
-            [0.0, 0.0, 1.0, 2.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
+        let a = [[0.01 * t.cos(), -t.sin(), 0.0, 5.0], [0.01 * t.sin(), t.cos(), 0.0, -7.0], [0.0, 0.0, 1.0, 2.0], [0.0, 0.0, 0.0, 1.0]];
         let g = Grid::world(&a, [4000, 300, 200]).unwrap();
         let mut d = g.shape;
         d.sort_unstable();
@@ -699,21 +738,21 @@ mod tests {
             let through_voxels = voxel_to_world(&a, g.to_voxel(p));
             assert!((0..3).all(|i| (w[i] - through_voxels[i]).abs() < 1e-6), "{w:?} {through_voxels:?}");
         }
-        // The image's corner voxels are inside the grid.
+        // The image's corner voxels are on the grid: each within a cell of a
+        // grid point (the last point of an axis may stop short of the image
+        // by less than a cell).
+        let cell = g.affine[0][0] * 3f64.sqrt() + 1e-9;
         for c in [[0.0, 0.0, 0.0], [3999.0, 299.0, 199.0], [0.0, 299.0, 0.0], [3999.0, 0.0, 199.0]] {
-            let v = g.to_voxel(g.from_world(voxel_to_world(&a, c)));
-            assert!((0..3).all(|i| (v[i] - c[i]).abs() <= [3.0, 0.05, 0.05][i] * 2.0), "{c:?} -> {v:?}");
+            let w = voxel_to_world(&a, c);
+            let p = voxel_to_world(&g.affine, g.from_world(w).map(|x| x as f64));
+            let d = ((0..3).map(|i| (p[i] - w[i]).powi(2)).sum::<f64>()).sqrt();
+            assert!(d <= cell, "{c:?}: {d} mm from the grid (a cell: {cell})");
         }
         assert!(Grid::world(&diag(1.0, 1.0, 1.0), [5, 5, 1]).is_none(), "flat image");
 
         // A tiny image whose affine has a microscopic voxel axis (found by
         // fuzzing): slices stay small instead of reaching the slice limits.
-        let a = [
-            [7.6e-6, 0.0, 0.0, -10.0],
-            [0.0, 0.94, -0.85, -12.0],
-            [0.0, 0.34, 2.35, -8.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
+        let a = [[7.6e-6, 0.0, 0.0, -10.0], [0.0, 0.94, -0.85, -12.0], [0.0, 0.34, 2.35, -8.0], [0.0, 0.0, 0.0, 1.0]];
         let g = Grid::world(&a, [8, 7, 6]).unwrap();
         let mut d = g.shape;
         d.sort_unstable();
@@ -723,6 +762,18 @@ mod tests {
         d.sort_unstable();
         assert!(d[2] * d[1] > RESAMPLED_SLICE_PIXELS, "16 × 700 × 600 allowed: {:?}", g.shape);
         assert!(d[2] * d[1] <= 16 * 700 * 600, "{:?}", g.shape);
+
+        // Nor a grid of huge volume, whose slices are each within the
+        // limits (found by fuzzing: a 6 × 5 × 4 MGZ file whose grid was
+        // 663 × 677 × 1547 points; its maximum projections took minutes).
+        let (c, s) = (45f64.to_radians().cos(), 45f64.to_radians().sin());
+        let a = [[1e-3 * c, -s * c, s * s, 0.0], [1e-3 * s, c * c, -c * s, 0.0], [0.0, s, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let g = Grid::world(&a, [6, 5, 4]).unwrap();
+        assert!(g.shape.iter().product::<usize>() <= RESAMPLED_GRID_POINTS, "{:?}", g.shape);
+        // A larger image may have 64 points for each of its voxels.
+        let g = Grid::world(&a, [60, 50, 40]).unwrap();
+        let points = g.shape.iter().product::<usize>();
+        assert!(points > RESAMPLED_GRID_POINTS && points <= 64 * 60 * 50 * 40, "{:?}", g.shape);
     }
 
     #[test]

@@ -66,6 +66,24 @@ fn opt_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
+/// A maximum projection asked for (`projection: "max"`, and `slab`, a
+/// thickness in mm, or the whole image without one); None for a slice.
+fn projection_of(req: &Value) -> Result<Option<Option<f64>>> {
+    let slab = match req.get("slab") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() && x > 0.0 => Some(x),
+            _ => bail!("bad_request", "'slab' must be a thickness in mm, more than 0"),
+        },
+    };
+    match opt_str(req, "projection")? {
+        None if slab.is_some() => bail!("bad_request", "'slab' needs 'projection'"),
+        None => Ok(None),
+        Some("max") => Ok(Some(slab)),
+        Some(p) => bail!("bad_request", "Unknown projection {} (max)", crate::header::clean_text(p)),
+    }
+}
+
 /// Two finite numbers.
 fn pair_of(v: &Value, message: &str) -> Result<(f64, f64)> {
     match v.as_array().map(|a| a.as_slice()) {
@@ -288,6 +306,7 @@ impl Session {
             "min": s.min,
             "max": s.max,
             "notes": s.notes,
+            "histogram": s.histogram.as_ref().map(|h| json!({"low": h.low, "high": h.high, "counts": h.counts})),
         });
         let effective = render::effective_colormap(v, colormap)?;
         let choices = render::colormap_choices(v)?;
@@ -532,13 +551,21 @@ impl Session {
         let plans = self.volume()?.plans(mode)?;
         let plan = plans.iter().find(|p| p.view == view).unwrap().clone();
         let index = index.clamp(0, plan.n_slices as i64 - 1) as usize;
+        let projection = projection_of(req)?;
+        let vol = self.volume()?;
+        let slices = projection.map(|slab| view::projected_slices(vol, &plan, index, slab));
         let cmap = render::effective_colormap(self.volume()?, colormap)?;
-        let key = (mode, cmap, view, index, self.volume()?.current_volume());
+        // (A projection is the same whatever the slice it was asked about.)
+        let at = if slices.is_some() { 0 } else { index };
+        let key = (mode, cmap, view, at, self.volume()?.current_volume(), slices.as_ref().map(|s| (s.start, s.end)));
         let (rgb, w, h) = match self.cache.get(&key) {
             Some(hit) => hit,
             None => {
                 let mut scratch = std::mem::take(&mut self.scratch);
-                let result = render::render_slice(self.volume()?, &plan, index, cmap, &mut scratch);
+                let result = match &slices {
+                    Some(s) => render::render_projection(self.volume()?, &plan, s.clone(), cmap, &mut scratch),
+                    None => render::render_slice(self.volume()?, &plan, index, cmap, &mut scratch),
+                };
                 self.scratch = scratch;
                 let (rgb, _) = result?;
                 let entry = (Arc::new(rgb), plan.width, plan.height);
@@ -546,10 +573,16 @@ impl Session {
                 entry
             }
         };
-        let header = json!({
+        let mut header = json!({
             "view": view, "index": index, "width": w, "height": h,
             "colormap": cmap, "format": "rgb8", "bytes": rgb.len(),
         });
+        // A maximum projection: the slices it takes (first and last).
+        if let (Some(slab), Some(s)) = (projection, &slices) {
+            header["projection"] = json!("max");
+            header["slab"] = json!(slab);
+            header["slices"] = json!([s.start, s.end - 1]);
+        }
         Ok(Reply::Binary(header, rgb))
     }
 
@@ -580,11 +613,31 @@ impl Session {
     /// Value under grid point `ijk`: that of the nearest voxel (`voxel`, null
     /// outside the image).
     fn op_value(&mut self, req: &Value) -> Result<Reply> {
-        let ijk = ijk_of(req.get("ijk"), "value requires 'ijk' as three integers")?;
+        let mut ijk = ijk_of(req.get("ijk"), "value requires 'ijk' as three integers")?;
         let grid = self.grid()?;
+        // In a maximum projection of a view: the value it shows there, that
+        // of the voxel along the view's axis where the largest is (`ijk` in
+        // the reply).
+        let projection = projection_of(req)?;
+        if let Some(slab) = projection {
+            let view = match opt_str(req, "view")? {
+                Some(v) => static_choice(v, &VIEWS, "view")?,
+                None => bail!("bad_request", "a value in a projection needs its 'view'"),
+            };
+            view::voxel_under(&grid, ijk)?;
+            let mode = self.effective_mode()?;
+            let plans = self.volume()?.plans(mode)?;
+            let plan = plans.iter().find(|p| p.view == view).unwrap().clone();
+            let g = ijk.map(|x| x as usize);
+            let slices = view::projected_slices(self.volume()?, &plan, g[plan.slice_axis], slab);
+            ijk = view::ray_max(self.volume()?, &plan, g, slices)?.map(|x| x as i64);
+        }
         let r = view::readout(self.volume()?, &grid, ijk)?;
         let json_value = r.value.map(|x| if r.categorical { x.to_label_json() } else { x.to_json() });
         let mut reply = json!({"ijk": r.ijk, "world": r.world_mm, "voxel": r.voxel, "value": json_value});
+        if projection.is_some() {
+            reply["projection"] = json!("max");
+        }
         if let Some(rgb) = r.rgb {
             reply["rgb"] = json!(rgb);
         }
@@ -634,11 +687,8 @@ pub fn respond(session: &mut Session, line: &[u8]) -> (Value, Option<Arc<Vec<u8>
             Ok(r) => r,
             Err(p) => {
                 // The details go to stderr (the previewer log), not to the UI.
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic".into());
+                let msg =
+                    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
                 eprintln!("nifti-preview: internal error: {msg}");
                 Err(PreviewError::new("internal", "Internal error in the preview backend."))
             }

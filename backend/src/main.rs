@@ -18,8 +18,8 @@ use gnome_nifti_preview::orientation::VIEWS;
 use gnome_nifti_preview::render::render_slice;
 use gnome_nifti_preview::volume::{self, Volume};
 use gnome_nifti_preview::{sandbox, server, thumbnail};
-use std::os::unix::fs::OpenOptionsExt;
 use serde_json::json;
+use std::os::unix::fs::OpenOptionsExt;
 
 const USAGE: &str = "usage: nifti-preview serve | info FILE [--json] [--data] [--mode M] [--no-series] | \
 render FILE -o OUT.png [--view V|all] [--index N] [--mode M] [--colormap C] | \
@@ -70,9 +70,8 @@ fn cmd_info(args: &Args) -> ExitCode {
         return ExitCode::from(64);
     };
     let mode = args.get("--mode").unwrap_or("neurological");
-    let options = gnome_nifti_preview::source::ReadOptions {
-        dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") },
-    };
+    let options =
+        gnome_nifti_preview::source::ReadOptions { dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") } };
     let mut vol = match Volume::open_with(Path::new(file), gnome_nifti_preview::volume::max_bytes_from_env(), options) {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -112,7 +111,13 @@ fn cmd_info(args: &Args) -> ExitCode {
     );
     println!("  shape        {:?}   volumes: {}", vol.header.shape, info["n_volumes"]);
     println!("  spacing      {:?} {}", &vol.header.zooms()[..vol.header.zooms().len().min(3)], vol.header.space_units());
-    println!("  datatype     {} ({}), slope {}, inter {}", info["datatype"].as_str().unwrap_or(""), info["dtype"].as_str().unwrap_or(""), vol.header.slope, vol.header.inter);
+    println!(
+        "  datatype     {} ({}), slope {}, inter {}",
+        info["datatype"].as_str().unwrap_or(""),
+        info["dtype"].as_str().unwrap_or(""),
+        vol.header.slope,
+        vol.header.inter
+    );
     println!("  orientation  {}  (affine from {})", info["orientation"].as_str().unwrap_or(""), vol.header.affine_source());
     for row in vol.affine.iter() {
         println!("               {}", row.iter().map(|x| format!("{x:10.4}")).collect::<Vec<_>>().join("  "));
@@ -122,8 +127,14 @@ fn cmd_info(args: &Args) -> ExitCode {
         let l = &p["labels"];
         println!(
             "  {:<9}    {}x{}, {} slices; left {} right {} top {} bottom {}",
-            view, p["width"], p["height"], p["n_slices"], l["left"].as_str().unwrap_or(""), l["right"].as_str().unwrap_or(""),
-            l["top"].as_str().unwrap_or(""), l["bottom"].as_str().unwrap_or("")
+            view,
+            p["width"],
+            p["height"],
+            p["n_slices"],
+            l["left"].as_str().unwrap_or(""),
+            l["right"].as_str().unwrap_or(""),
+            l["top"].as_str().unwrap_or(""),
+            l["bottom"].as_str().unwrap_or("")
         );
     }
     if let Some(s) = info.get("stats") {
@@ -143,9 +154,8 @@ fn cmd_dump(args: &Args) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(64);
     };
-    let options = gnome_nifti_preview::source::ReadOptions {
-        dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") },
-    };
+    let options =
+        gnome_nifti_preview::source::ReadOptions { dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") } };
     let mut vol = match Volume::open_with(Path::new(file), gnome_nifti_preview::volume::max_bytes_from_env(), options) {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -197,9 +207,8 @@ fn cmd_render(args: &Args) -> ExitCode {
         }
         None => None,
     };
-    let options = gnome_nifti_preview::source::ReadOptions {
-        dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") },
-    };
+    let options =
+        gnome_nifti_preview::source::ReadOptions { dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") } };
     let mut vol = match Volume::open_with(Path::new(file), gnome_nifti_preview::volume::max_bytes_from_env(), options) {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -305,7 +314,8 @@ fn cmd_thumbnail(args: &Args) -> ExitCode {
     }
     // A DICOM file alone: its series would mean reading the whole folder.
     let options = gnome_nifti_preview::source::ReadOptions { dicom: gnome_nifti_preview::formats::dicom::Options { series: false } };
-    let picture = Volume::open_with(Path::new(input), opts.max_image_bytes, options).and_then(|mut v| thumbnail::render(&mut v, &opts));
+    // (And the image alone: GNOME makes thumbnails where no other file is.)
+    let picture = Volume::open_alone(Path::new(input), opts.max_image_bytes, options).and_then(|mut v| thumbnail::render(&mut v, &opts));
     let picture = match picture {
         Ok(p) => p,
         Err(e) => return fail(e),
@@ -321,10 +331,9 @@ fn cmd_thumbnail(args: &Args) -> ExitCode {
 fn cmd_bench(args: &Args) -> ExitCode {
     for file in &args.positional {
         let t0 = Instant::now();
-        let options = gnome_nifti_preview::source::ReadOptions {
-        dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") },
-    };
-    let mut vol = match Volume::open_with(Path::new(file), gnome_nifti_preview::volume::max_bytes_from_env(), options) {
+        let options =
+            gnome_nifti_preview::source::ReadOptions { dicom: gnome_nifti_preview::formats::dicom::Options { series: !args.has("--no-series") } };
+        let mut vol = match Volume::open_with(Path::new(file), gnome_nifti_preview::volume::max_bytes_from_env(), options) {
             Ok(v) => v,
             Err(e) => {
                 println!("{}", json!({"file": file, "error": e.code}));
@@ -373,12 +382,7 @@ fn cmd_bench(args: &Args) -> ExitCode {
 fn peak_rss_mb() -> f64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<f64>().ok())
-        })
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<f64>().ok()))
         .map(|kb| kb / 1024.0)
         .unwrap_or(f64::NAN)
 }
@@ -392,8 +396,21 @@ fn main() -> ExitCode {
     let rest = &raw[1..];
     let args = match Args::parse(
         rest,
-        &["-o", "--output", "--mode", "--colormap", "--view", "--index", "-s", "--size", "--max-file-mb", "--max-image-mb",
-          "--palette", "--percentiles", "--labels"],
+        &[
+            "-o",
+            "--output",
+            "--mode",
+            "--colormap",
+            "--view",
+            "--index",
+            "-s",
+            "--size",
+            "--max-file-mb",
+            "--max-image-mb",
+            "--palette",
+            "--percentiles",
+            "--labels",
+        ],
     ) {
         Ok(a) => a,
         Err(e) => {

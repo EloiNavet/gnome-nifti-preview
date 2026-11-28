@@ -28,7 +28,7 @@ const PAGES = [
             fields: ['startVolume', 'window4d', 'timecourse']},
     ]},
     {name: 'panel', title: 'Panel', icon: 'view-list-symbolic', groups: [
-        {title: 'Sections', fields: ['affine']},
+        {title: 'Sections', fields: ['affine', 'histogram', 'acquisition']},
         {title: 'Rows', description: 'Rows of the metadata panel, in this order.', fields: ['panelRows']},
     ]},
     {name: 'thumbnails', title: 'Thumbnails', icon: 'image-x-generic-symbolic', groups: [

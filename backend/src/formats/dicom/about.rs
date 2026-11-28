@@ -74,10 +74,26 @@ pub fn about(p: &Parsed, file_size: u64) -> Value {
         (None, None) => String::new(),
     };
     push("Series", series);
-    push("Study", [text(tags::STUDY_DESCRIPTION), super::date(&text(tags::STUDY_DATE))].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · "));
+    push(
+        "Study",
+        [text(tags::STUDY_DESCRIPTION), super::date(&text(tags::STUDY_DATE))]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · "),
+    );
     push("Content date", super::date(&text(tags::CONTENT_DATE)));
     push("Title", text(tags::DOCUMENT_TITLE));
-    push("Status", [text(tags::COMPLETION_FLAG), text(tags::VERIFICATION_FLAG)].iter().filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" · "));
+    push(
+        "Status",
+        [text(tags::COMPLETION_FLAG), text(tags::VERIFICATION_FLAG)]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    );
     let name = p.syntax.name();
     push("Transfer syntax", if name.is_empty() { p.syntax.uid.clone() } else { name.to_string() });
 
@@ -218,7 +234,8 @@ fn waveforms(set: &DataSet) -> Option<Value> {
         }
         let label = s.text(tags::MULTIPLEX_GROUP_LABEL).unwrap_or_else(|| format!("Group {}", i + 1));
         rows.push((label, what));
-        let names: Vec<String> = s.items(tags::CHANNEL_DEFINITION_SEQUENCE).iter().filter_map(|c| meaning(&c.set, tags::CHANNEL_SOURCE_SEQUENCE)).collect();
+        let names: Vec<String> =
+            s.items(tags::CHANNEL_DEFINITION_SEQUENCE).iter().filter_map(|c| meaning(&c.set, tags::CHANNEL_SOURCE_SEQUENCE)).collect();
         if !names.is_empty() {
             let shown: Vec<String> = names.iter().take(24).cloned().collect();
             let more = if names.len() > shown.len() { ", …" } else { "" };

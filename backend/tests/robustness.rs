@@ -237,8 +237,10 @@ fn other_formats_mutated_never_panic() {
     let dir = tmpdir("mutated-formats");
     let data: Vec<u8> = (0..(6 * 5 * 4 * 3 * 4)).map(|i| (i % 251) as u8).collect();
     let mif = |layout: &str, dt: &str, n: usize| -> Vec<u8> {
-        let head = format!("mrtrix image\ndim: 6,5,4,3\nvox: 1,2,3,nan\nlayout: {layout}\ndatatype: {dt}\n\
-transform: 0,1,0,5\ntransform: 1,0,0,-3\ntransform: 0,0,1,2\nscaling: 1,2\nfile: . 256\nEND\n");
+        let head = format!(
+            "mrtrix image\ndim: 6,5,4,3\nvox: 1,2,3,nan\nlayout: {layout}\ndatatype: {dt}\n\
+transform: 0,1,0,5\ntransform: 1,0,0,-3\ntransform: 0,0,1,2\nscaling: 1,2\nfile: . 256\nEND\n"
+        );
         let mut b = head.into_bytes();
         b.resize(256, b' ');
         b.extend_from_slice(&data[..n]);
@@ -249,7 +251,8 @@ transform: 0,1,0,5\ntransform: 1,0,0,-3\ntransform: 0,0,1,2\nscaling: 1,2\nfile:
             "NRRD0004\ntype: short\ndimension: 4\nspace: left-posterior-superior\nsizes: 3 6 5 4\n\
 space directions: none (1,0,0) (0,2,0) (0,0,3)\nkinds: list domain domain domain\nendian: big\nencoding: {encoding}\n\
 space origin: (1,2,3)\n{extra}\n"
-        ).into_bytes();
+        )
+        .into_bytes();
         b.extend(payload);
         b
     };
@@ -272,7 +275,14 @@ space origin: (1,2,3)\n{extra}\n"
         ("i.mgh", mgh.clone()),
         // Text and bzip2 encodings, a MetaImage with zlib data, an MRtrix header alone.
         ("j.nrrd", nrrd("", "ascii", data[..360].iter().map(|v| v.to_string() + "\n").collect::<String>().into_bytes())),
-        ("k.nrrd", [b"NRRD0004\ntype: uchar\ndimension: 3\nsizes: 3 3 2\nencoding: bzip2\n\n".as_slice(), include_bytes!("../src/formats/testdata/hello.bz2")].concat()),
+        (
+            "k.nrrd",
+            [
+                b"NRRD0004\ntype: uchar\ndimension: 3\nsizes: 3 3 2\nencoding: bzip2\n\n".as_slice(),
+                include_bytes!("../src/formats/testdata/hello.bz2"),
+            ]
+            .concat(),
+        ),
         ("l.mha", {
             let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
             std::io::Write::write_all(&mut z, &data[..6 * 5 * 4 * 3 * 2]).unwrap();

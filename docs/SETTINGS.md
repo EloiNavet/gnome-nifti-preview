@@ -69,6 +69,12 @@ show-patient = false
 rows = dimensions, volumes, voxel-size, orientation, obliquity, transform, datatype, scaling, labels, range, window, intent, description, format, size, details, label-list
 # The Affine section (bottom right of the panel)
 affine = true
+# The histogram of the grey levels (64 classes, logarithmic), the window as a
+# band, under the sections
+histogram = true
+# The Acquisition section: what the JSON sidecars of a BIDS dataset tell of
+# an image (scanner, field, TR, TE, flip angle, tracer…)
+acquisition = true
 
 [thumbnails]
 # Thumbnails in Files (they also need the program install.sh copies to

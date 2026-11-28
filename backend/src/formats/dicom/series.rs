@@ -137,9 +137,7 @@ fn spacing(set: &DataSet) -> Option<[f64; 2]> {
 }
 
 fn thickness(set: &DataSet) -> Option<f64> {
-    set.number(tags::SPACING_BETWEEN_SLICES)
-        .filter(|v| *v > 0.0)
-        .or_else(|| set.number(tags::SLICE_THICKNESS).filter(|v| *v > 0.0))
+    set.number(tags::SPACING_BETWEEN_SLICES).filter(|v| *v > 0.0).or_else(|| set.number(tags::SLICE_THICKNESS).filter(|v| *v > 0.0))
 }
 
 /// HHMMSS.FFFFFF as seconds.
@@ -246,9 +244,7 @@ pub fn csa_value(set: &DataSet, name: &str) -> Option<Vec<f64>> {
 
 /// Every frame of a file, placed.
 pub fn frames_of(set: &DataSet, desc: &PixelDesc, source: usize) -> Vec<FrameGeo> {
-    let file_rescale = rescale_of(set)
-        .or_else(|| set.number(tags::DOSE_GRID_SCALING).filter(|s| *s > 0.0).map(|s| (s, 0.0)))
-        .unwrap_or((1.0, 0.0));
+    let file_rescale = rescale_of(set).or_else(|| set.number(tags::DOSE_GRID_SCALING).filter(|s| *s > 0.0).map(|s| (s, 0.0))).unwrap_or((1.0, 0.0));
     let base = FrameGeo {
         source,
         frame: 0,
@@ -289,9 +285,7 @@ pub fn frames_of(set: &DataSet, desc: &PixelDesc, source: usize) -> Vec<FrameGeo
     }
     // Other multi-frame images (ultrasound or angiography cines, nuclear
     // medicine): frames in time, without a position each.
-    (0..desc.frames)
-        .map(|k| FrameGeo { frame: k, position: None, order: [k as f64, 0.0, 0.0, 0.0, 0.0, 0.0], ..base.clone() })
-        .collect()
+    (0..desc.frames).map(|k| FrameGeo { frame: k, position: None, order: [k as f64, 0.0, 0.0, 0.0, 0.0, 0.0], ..base.clone() }).collect()
 }
 
 /// Frames of an enhanced multi-frame image (shared and per-frame groups).
@@ -325,9 +319,7 @@ fn enhanced(set: &DataSet, desc: &PixelDesc, source: usize, base: FrameGeo) -> V
                 }
             });
             let key = key.or_else(|| {
-                group(tags::SEGMENT_IDENTIFICATION_SEQUENCE)
-                    .and_then(|s| s.int(tags::REFERENCED_SEGMENT_NUMBER))
-                    .map(|s| (vec![s], segment.clone()))
+                group(tags::SEGMENT_IDENTIFICATION_SEQUENCE).and_then(|s| s.int(tags::REFERENCED_SEGMENT_NUMBER)).map(|s| (vec![s], segment.clone()))
             });
             let (key, key_dims) = key.map_or((None, None), |(k, d)| (Some(k), Some(d)));
             FrameGeo {
@@ -355,7 +347,9 @@ fn enhanced(set: &DataSet, desc: &PixelDesc, source: usize, base: FrameGeo) -> V
 /// geometry: the position given is the corner of the whole mosaic).
 fn mosaic(set: &DataSet, m: Mosaic, base: FrameGeo) -> Vec<FrameGeo> {
     let (Some(p), Some(o), Some(s)) = (base.position, base.orientation, base.spacing) else {
-        return (0..m.images).map(|k| FrameGeo { tile: Some(k), position: None, order: [k as f64, 0.0, 0.0, 0.0, 0.0, 0.0], ..base.clone() }).collect();
+        return (0..m.images)
+            .map(|k| FrameGeo { tile: Some(k), position: None, order: [k as f64, 0.0, 0.0, 0.0, 0.0, 0.0], ..base.clone() })
+            .collect();
     };
     let (row, col) = ([o[0], o[1], o[2]], [o[3], o[4], o[5]]);
     // nibabel: (mosaic size − mosaic size / tiles per side) / 2, in pixels.
@@ -363,18 +357,10 @@ fn mosaic(set: &DataSet, m: Mosaic, base: FrameGeo) -> Vec<FrameGeo> {
     let full = [full[0].max(m.full_rows), full[1].max(m.full_cols)];
     let fix = [(full[0] as f64 - full[0] as f64 / m.per_side as f64) / 2.0, (full[1] as f64 - full[1] as f64 / m.per_side as f64) / 2.0];
     let corner: [f64; 3] = std::array::from_fn(|a| p[a] + col[a] * s[0] * fix[0] + row[a] * s[1] * fix[1]);
-    let normal = csa_value(set, "SliceNormalVector")
-        .and_then(|v| vec3(&v))
-        .filter(|n| norm(*n) > 0.5)
-        .map(unit)
-        .unwrap_or_else(|| cross(row, col));
+    let normal = csa_value(set, "SliceNormalVector").and_then(|v| vec3(&v)).filter(|n| norm(*n) > 0.5).map(unit).unwrap_or_else(|| cross(row, col));
     let step = base.thickness.unwrap_or(1.0);
     (0..m.images)
-        .map(|k| FrameGeo {
-            tile: Some(k),
-            position: Some(std::array::from_fn(|a| corner[a] + normal[a] * step * k as f64)),
-            ..base.clone()
-        })
+        .map(|k| FrameGeo { tile: Some(k), position: Some(std::array::from_fn(|a| corner[a] + normal[a] * step * k as f64)), ..base.clone() })
         .collect()
 }
 
@@ -586,7 +572,8 @@ mod tests {
     #[test]
     fn axial_stack_and_volumes() {
         // Three slices, two volumes, shuffled.
-        let frames: Vec<FrameGeo> = vec![frame(0, 4.0, 2.0), frame(1, 0.0, 1.0), frame(2, 2.0, 1.0), frame(3, 0.0, 2.0), frame(4, 4.0, 1.0), frame(5, 2.0, 2.0)];
+        let frames: Vec<FrameGeo> =
+            vec![frame(0, 4.0, 2.0), frame(1, 0.0, 1.0), frame(2, 2.0, 1.0), frame(3, 0.0, 2.0), frame(4, 4.0, 1.0), frame(5, 2.0, 2.0)];
         let a = assemble(&frames);
         assert_eq!((a.nz, a.nt), (3, 2));
         assert_eq!(a.slots, vec![Some(1), Some(2), Some(4), Some(3), Some(5), Some(0)]);

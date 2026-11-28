@@ -1,11 +1,46 @@
 # Benchmarks
 
-The first section was measured in October 2026 on a laptop. The others are
+The first two sections were measured in October and November 2026 on a laptop. The others are
 historical measurements from the initial implementation (cloud container,
 4 vCPU x86_64, files in the page cache, synthetic data, medians of several cold
 processes); they have not been rerun for the later oblique resampling,
 spectroscopy and exact 64-bit label paths and are not latency guarantees for
 those features.
+
+## 0.3.0 against 0.2.1
+
+Same laptop, November 2026, both versions built from their tags in release,
+files of `tests/samples` in the page cache, medians of 5 cold processes.
+
+Through the protocol (`open`, `load`, the three centre slices), and the peak
+RSS of the backend:
+
+| File | 0.2.1 | 0.3.0 | Peak RSS |
+|---|---|---|---|
+| MNI T1 181×217×181 float32, 25 MB `.nii.gz` | 91 ms | 88 ms | 55 MiB |
+| T1 `.nii.gz` of 47 MB | 130 ms | 119 ms | 97 MiB |
+| CT angiography, 64 MB `.nrrd` | 296 ms | 314 ms | 225 MiB |
+| DICOM multi-frame 512×512×56×2, 59 MB | 119 ms | 124 ms | 82 MiB |
+| FreeSurfer `aparc.a2009s+aseg.mgz` | 148 ms | 136 ms | 72 MiB |
+| DWI, detached NRRD with gzip data, 68 MB | 443 ms | 433 ms | 139 MiB |
+
+The differences are within the noise of the measure: the sidecars of 0.3.0
+(none beside these files) and the histogram of the statistics cost nothing
+visible.
+
+nitty's quick look of the MNI T1 (`nitty -p --width 200`, one process, peak
+RSS 56 MB both): half blocks 0.08 → 0.11 s, Sixel 0.14 → 0.17 s, Kitty 0.10
+→ 0.13 s, octants (new) 0.12 s. The 30 ms are the box of the signal the views
+are cropped to (`--no-crop`: 0.10 s), which reads the whole volume once. A
+montage of 20 such T1 images (`--montage axial`) takes 2.2 s and 57 MB.
+
+A long session stays bounded: playing a 4D DICOM image (59 MB) for eight
+minutes while moving the cursor now and then, nitty's memory grows from 72 to
+101 MB as its slice cache (64 MiB a file, `NIFTI_PREVIEW_CACHE_BYTES`) fills; moving through every slice,
+it reaches 113 MB within seconds and stays there.
+
+In GNOME Sushi (integration test, test phantom, three slices on screen): 89 ms
+(Sushi 46), 49 ms (Sushi 50), 52 ms (Sushi 51).
 
 ## 4D, DICOM and network files
 

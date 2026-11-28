@@ -5,6 +5,7 @@
 //! on a helper thread.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -22,7 +23,9 @@ use crate::voxel::VoxelValue;
 const CACHE_ENTRY_OVERHEAD: usize = 256;
 
 /// Mode, colormap, view, slice index and volume.
-pub type SliceKey = (&'static str, &'static str, &'static str, usize, usize);
+/// What a drawn slice shows: (display mode, colormap, view, slice, volume,
+/// and for a maximum projection the slices it takes, first and end).
+pub type SliceKey = (&'static str, &'static str, &'static str, usize, usize, Option<(usize, usize)>);
 
 /// RGB8 slices already drawn (pixels, width, height), least recently used
 /// dropped first, within a byte budget.
@@ -103,6 +106,79 @@ pub fn start_cursor(vol: &Volume, grid: &Grid) -> [usize; 3] {
             }
         }
         None => grid.center(),
+    }
+}
+
+/// Room kept around the signal of an image (mm), and its least number of
+/// voxels.
+const SIGNAL_MARGIN_MM: f64 = 3.0;
+const SIGNAL_MARGIN_VOXELS: usize = 2;
+/// The share of the signal that may lie past each end of its box along an
+/// axis: a few bright voxels far out (noise, an artefact) do not stretch it.
+const SIGNAL_TRIM: f64 = 0.001;
+/// Voxels read at most to find the signal of an image. In a larger one,
+/// every second (third...) voxel along each axis is read, and the box is
+/// given as much more room.
+pub const SIGNAL_VOXELS: usize = 16 << 20;
+
+/// The box of `grid` (the grid of the views) the volume shown has signal in,
+/// with a little room around it: what a viewer may show instead of the whole
+/// field of view, most of which is often air, or for an oblique image the
+/// empty corners of a grid along the anatomical axes. The labels of a
+/// segmentation, exactly; in any other image the voxels
+/// `Volume::signal_profiles` counts, but for the thousandth of them furthest
+/// out along each axis. None when there is no signal.
+pub fn signal_box(vol: &mut Volume, grid: &Grid) -> Result<Option<[Range<usize>; 3]>> {
+    signal_box_reading(vol, grid, SIGNAL_VOXELS)
+}
+
+/// `signal_box`, reading about `budget` voxels at most.
+pub fn signal_box_reading(vol: &mut Volume, grid: &Grid, budget: usize) -> Result<Option<[Range<usize>; 3]>> {
+    let stride = ((vol.n_voxels() as f64 / budget.max(1) as f64).cbrt().ceil() as usize).max(1);
+    let Some(planes) = vol.signal_profiles(grid, stride)? else { return Ok(None) };
+    let exact = vol.stats()?.labels.is_labels;
+    let mm = vol.mm_per_unit();
+    let length = |affine: &orientation::Mat4, a: usize| {
+        let l = (0..3).map(|r| affine[r][a] * mm).map(|x| x * x).sum::<f64>().sqrt();
+        if l.is_finite() && l > 0.0 {
+            l
+        } else {
+            1.0
+        }
+    };
+    // Signal may lie in the voxels between two that were read: as far as
+    // the image's largest voxel, times those skipped.
+    let skipped = (stride - 1) as f64 * (0..3).map(|a| length(&vol.affine, a)).fold(0.0, f64::max);
+    let mut out = [0..0, 0..0, 0..0];
+    for a in 0..3 {
+        let counts = &planes[a];
+        let total: u64 = counts.iter().sum();
+        let allowed = if exact { 0 } else { (total as f64 * SIGNAL_TRIM) as u64 };
+        let (Some(first), Some(last)) = (reach(counts, allowed, false), reach(counts, allowed, true)) else { return Ok(None) };
+        // The size of a step of the grid along this axis: the length of its
+        // column of the grid's affine (1 when unusable).
+        let size = length(&grid.affine, a);
+        // (Less a millionth: a voxel of 1 mm on a rotated affine measures
+        // 0.9999999999999999 mm, and 3 mm are three of them, not four.)
+        let steps = |mm: f64| ((mm / size) - 1e-6).ceil().clamp(0.0, 1e6) as usize;
+        let margin = steps(SIGNAL_MARGIN_MM).max(SIGNAL_MARGIN_VOXELS) + if grid.resampled { steps(skipped) } else { stride - 1 };
+        out[a] = first.min(last).saturating_sub(margin)..(first.max(last) + 1 + margin).min(counts.len());
+    }
+    Ok(Some(out))
+}
+
+/// The first index of `counts`, read from its start or from its end, where
+/// more than `allowed` voxels have been passed.
+fn reach(counts: &[u64], allowed: u64, from_end: bool) -> Option<usize> {
+    let mut passed = 0u64;
+    let mut far_enough = |i: &usize| {
+        passed += counts[*i];
+        passed > allowed
+    };
+    if from_end {
+        (0..counts.len()).rev().find(&mut far_enough)
+    } else {
+        (0..counts.len()).find(&mut far_enough)
     }
 }
 
@@ -207,6 +283,44 @@ pub fn readout(vol: &mut Volume, grid: &Grid, ijk: [i64; 3]) -> Result<Readout> 
     Ok(Readout { ijk, world_mm, voxel, value, categorical, rgb, label })
 }
 
+/// The thicknesses of slab a maximum projection goes through, thinnest
+/// last (None: the whole image).
+pub const SLABS_MM: [Option<f64>; 6] = [None, Some(80.0), Some(40.0), Some(20.0), Some(10.0), Some(5.0)];
+
+/// The slices of view `plan` a maximum projection about slice `index`
+/// takes: all of them, or those of a slab at least `slab_mm` thick centred
+/// on it (an odd number of slices, the slice itself at least).
+pub fn projected_slices(vol: &Volume, plan: &ViewPlan, index: usize, slab_mm: Option<f64>) -> Range<usize> {
+    let n = plan.n_slices.max(1);
+    let Some(mm) = slab_mm else { return 0..n };
+    let a = &plan.grid.affine;
+    let k = plan.slice_axis;
+    let spacing = (a[0][k] * a[0][k] + a[1][k] * a[1][k] + a[2][k] * a[2][k]).sqrt() * vol.mm_per_unit();
+    let half = mm / spacing;
+    let half = if half.is_finite() && half > 1.0 { (((half - 1.0) / 2.0).ceil() as usize).min(n) } else { 0 };
+    let index = index.min(n - 1);
+    index.saturating_sub(half)..(index + half + 1).min(n)
+}
+
+/// The point of the grid on view `plan`'s ray through `ijk` (along its
+/// slice axis, over `slices`) where the voxel shown has the largest value:
+/// what a maximum projection shows there (the first such point). `ijk`
+/// itself when no voxel there has a finite value.
+pub fn ray_max(vol: &mut Volume, plan: &ViewPlan, ijk: [usize; 3], slices: Range<usize>) -> Result<[usize; 3]> {
+    let grid = plan.grid.clone();
+    let mut best: Option<([usize; 3], VoxelValue)> = None;
+    for s in slices.start..slices.end.min(plan.n_slices) {
+        let mut g = ijk;
+        g[plan.slice_axis] = s;
+        let Some(p) = grid.voxel_at(g) else { continue };
+        let Some(v) = vol.exact_value_at(p.map(|x| x as i64))?.filter(|v| v.is_finite()) else { continue };
+        if best.as_ref().is_none_or(|(_, b)| b.less_than(v)) {
+            best = Some((g, v));
+        }
+    }
+    Ok(best.map_or(ijk, |(g, _)| g))
+}
+
 /// One label of a segmentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelRow {
@@ -268,9 +382,7 @@ pub fn single_view(vol: &Volume, plans: &[ViewPlan; 3]) -> Option<&'static str> 
     if vol.mrs.is_some() || vol.header.shape.get(2).copied().unwrap_or(1) != 1 {
         return None;
     }
-    ["axial", "coronal", "sagittal"].into_iter().find(|view| {
-        plans.iter().any(|p| p.view == *view && p.n_slices == 1 && p.width > 1 && p.height > 1)
-    })
+    ["axial", "coronal", "sagittal"].into_iter().find(|view| plans.iter().any(|p| p.view == *view && p.n_slices == 1 && p.width > 1 && p.height > 1))
 }
 
 /// The DICOM series next to the image (its folder, or its DICOMDIR), read

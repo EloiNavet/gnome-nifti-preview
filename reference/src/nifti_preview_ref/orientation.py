@@ -39,6 +39,9 @@ MAX_SLICE_PIXELS = 16 * 1024**2
 MAX_SLICE_SIDE = 16384
 # Resampled slices may always have this many pixels (see Grid.world).
 RESAMPLED_SLICE_PIXELS = 1 << 20
+# Points a resampled grid may have whatever the image (128³), and no more than
+# 64 for each voxel of a larger one: a maximum projection reads them all.
+RESAMPLED_GRID_POINTS = 1 << 21
 
 # World (RAS+) axis -> (letter at the negative end, letter at the positive end)
 _LETTERS = (("L", "R"), ("P", "A"), ("I", "S"))
@@ -113,7 +116,8 @@ class Grid:
         moves by the size of the voxel axis closest to the slice normal. None
         for images that are flat (a dimension of 1) or degenerate. Slices have
         at most 16 times the pixels of the largest stored slice (and at least
-        1 Mpixel)."""
+        1 Mpixel), and the grid 64 points for each voxel (and at least
+        128³)."""
         shape3 = tuple(int(n) for n in shape3)
         if any(n < 2 for n in shape3):
             return None
@@ -136,6 +140,7 @@ class Grid:
         # Coarser if needed to keep slices within the slice limits.
         stored = sorted(shape3)
         budget = min(MAX_SLICE_PIXELS, max(16 * stored[2] * stored[1], RESAMPLED_SLICE_PIXELS))
+        points_budget = max(float(stored[2]) * float(stored[1]) * float(stored[0]) * 64.0, float(RESAMPLED_GRID_POINTS))
         while True:
             shape = []
             for r in range(3):
@@ -143,10 +148,11 @@ class Grid:
                 if not (n >= 0.0 and n < 1e9):
                     return None
                 shape.append(math.floor(n) + 1)
-            b, big = sorted(shape)[1:]
-            if big <= MAX_SLICE_SIDE and big * b <= budget:
+            small, b, big = sorted(shape)
+            points = float(big) * float(b) * float(small)
+            if big <= MAX_SLICE_SIDE and big * b <= budget and points <= points_budget:
                 break
-            f = max(big / MAX_SLICE_SIDE, math.sqrt(float(big) * float(b) / budget))
+            f = max(big / MAX_SLICE_SIDE, math.sqrt(float(big) * float(b) / budget), (points / points_budget) ** (1.0 / 3.0))
             spacing *= f * 1.001
         g = [[0.0] * 4 for _ in range(4)]
         steps = []

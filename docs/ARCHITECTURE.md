@@ -82,9 +82,16 @@ Two facts about Sushi shaped the design:
   greedy axis assignment), the display grid (the voxel grid, or a world-aligned
   grid for oblique images, with trilinear and nearest sampling), view plans
   (sliced axis, screen axes, flips, edge labels, pixel size), obliquity.
+* `volume.rs` statistics — the window, label detection, NaN count and a
+  64-class histogram (`Histogram`), all from one strided sample of the
+  volume shown.
 * `window.rs`, `labels.rs`, `render.rs` — percentile window, label-map detection,
   categorical palette, slice → RGB8 (grayscale, label colours, or the colours of
-  an RGB image).
+  an RGB image); a maximum intensity projection of a range of slices (the
+  largest value at each pixel, NaN ignored; the largest label of a label
+  map), with `view::projected_slices` (the slices of a slab so many mm
+  thick) and `view::ray_max` (the voxel of a ray where its maximum is, the
+  value a projection shows).
 * `mrs.rs` — NIfTI-MRS spectroscopy: detection, metadata from the JSON
   extension, combination of transients, FFT (radix 2, Bluestein for other
   lengths), chemical-shift axis and zero-order phase.
@@ -93,8 +100,35 @@ Two facts about Sushi shaped the design:
   of a sparse segmentation's labels), the value under a grid point with the
   name, voxel count and volume of its label, the list of labels, a cursor
   carried to another display mode's grid, the DICOM series next to an image,
-  the LRU slice cache, and a volume read on a helper thread. `server.rs` and
-  nitty both build on it.
+  the LRU slice cache, a volume read on a helper thread, and the box of the
+  signal on the grid of the views (the labels of a segmentation; else the
+  voxels above the darkest twentieth of the automatic window, but for a
+  thousandth of them at each end of an axis; 3 mm of room; in an image of
+  more than 16 million voxels one voxel in two, three... is read along each
+  axis, and the box given as much more room). `server.rs` and nitty both
+  build on it; the box is used by nitty only so far.
+* `overlay.rs` — a second image over another: each pixel of a slice of the
+  base image is a point of the world (the grid's affine), read in the
+  overlay through the inverse of its own affine: the nearest voxel for
+  labels (their colours, 0 clear; a binary mask in one colour), between
+  voxels for intensities (its window and palette, clear at the dark end of
+  the window). Used by nitty only so far.
+* `bids.rs` — what a BIDS dataset tells of a NIfTI image: the acquisition
+  in JSON sidecars (the fields shown become rows of the panel, with their
+  units), the names and colours of the labels of a segmentation in a
+  `_dseg.tsv`. Outside a dataset, the files of the image's own name; in one
+  (a `dataset_description.json` in the image's folder or one of the five
+  above), the inheritance principle: a file of a folder between the root
+  and the image is the image's when it has its suffix and no entity its
+  name has not; JSON files are read from the root down, a nearer key
+  replacing a farther one, and of label tables the nearest alone is used.
+  The table is laid over what the image has without it (FreeSurfer's names
+  and colours for one of its parcellations). Read when the image is
+  opened, bounded (1 MiB a sidecar, 16 sidecars, 4 MiB a table, 100 000
+  names a folder), never needed: a file that cannot be used is said in the
+  warnings. On a network file system only the image's own files are read
+  (`read_own`: listing the root of a large dataset there takes seconds).
+  `Volume::open_alone` reads none of this (thumbnails).
 * `panel.rs` — the text of the side panel, of the readout and of the volume
   line, ported from `viewState.js` with JavaScript's number formatting, for
   viewers written in Rust (`tests/gjs` compares the two).
@@ -165,16 +199,63 @@ no TUI crate, no terminfo.
 
 * `viewer.rs` — an opened image as both modes show it: the volume, the display
   mode and colormap, the three view plans, the cursor (a grid point), the
-  cache of drawn slices.
-* `picture.rs` — `render_slice` (cached) → `thumbnail::resample` to the pixels
-  the terminal has for the view (nearest voxel for labels) → the crosshair
-  drawn at that size.
+  cache of drawn slices; and what the views show of their slices: the box of
+  the signal (`view::signal_box`, looked for once, on the grid of the views
+  and in the volume shown then), grown to wherever the cursor goes and never
+  shrunk back, so that the views do not jump (F: the whole field of view, or
+  the signal again; `--no-crop`). Zooming (`+`, `-`, `=`, Ctrl + wheel) makes
+  that box smaller by steps of √2 for the three views at once, which keep
+  one scale: the voxel under the cursor stays where it is in each; the box
+  then keeps its size, is moved by Ctrl + arrows and goes where the cursor
+  goes. A cursor left beside what a view shows keeps the line of its
+  crosshair that still crosses the view. M makes every view a maximum
+  projection (`projection`: the whole image, or a slab about the cursor);
+  the readout is then that of the active view's ray (`readout_in`), and a
+  click goes to the voxel where its maximum is. The distance mark (m, Alt +
+  click) is a point of the world in mm, kept from file to file; each view
+  that shows it (`mark_shown`) draws it as a plus whose pixels are exact.
+* `picture.rs` — `render_slice` (cached) → the part of the slice the view
+  shows → `thumbnail::resample` to the pixels the terminal has for it
+  (nearest voxel for labels) → the crosshair drawn at that size: thin
+  lines, the image showing through. Clicks, the crosshair and the marks of
+  the margins go through the same part (`Crop`). An overlay (`--overlay`)
+  is laid on the picture once it is scaled, read at the nearest pixel of
+  the slice, so that its colours are mixed with the image under them and
+  never with each other.
 * `layout.rs` — boxes of a title row, a row of orientation letters above and
   below the image and a column on each side; the views share one physical
   scale and are put in a row, a column or two rows, whichever shows them
-  largest (the quick look: always a row).
+  largest (the quick look: always a row); a view shorter than its row is in
+  the middle of it. `--layout grid`: three views in a grid at one scale
+  (the first two above, the third under the first) and the cell left free,
+  where the viewer puts its panel instead of giving it a column, on the
+  figure's ground; when that cell is too small for a panel (24 × 6 cells),
+  the usual arrangement. `--compare`: the views of two files, a row for each
+  file or a row for each view with the two side by side, whichever shows
+  them largest.
+* `draw.rs` (the line under the figure) — the colours of the grey levels
+  between the window's values (a ramp through the palette, inverted for
+  MONOCHROME1, characters in a text-only terminal) and a scale bar, the
+  longest round length in mm within a sixth of the line at the views' scale
+  (`Viewer::cells_per_mm`). The viewer keeps a row for it when the terminal
+  has twelve or more; the quick look has it under its figure.
+* `draw.rs` — the views as one figure: a black ground across their rows
+  (not islands on the terminal's own background), grey titles and
+  orientation letters, the active view's title white and bold; the stroke of
+  the crosshair (in text cells one pixel, drawn stronger in octants where a
+  pixel is finer; in a picture the terminal draws, a fifth of a cell wide);
+  the marks of the margins.
 * `blocks.rs`, `graphics/` — the encoders: half blocks `▄` (upper pixel as
-  background, lower as foreground; a space when both are equal), characters by
+  background, lower as foreground; a space when both are equal), octants (the
+  256 patterns of 2 × 4 blocks: the 230 octants of Unicode 16 and the 26
+  block characters Unicode already had; a cell has two colours: its 8 pixels
+  are put in order along the line between the two colours furthest apart,
+  cut in two where each group is closest to its mean, and each group shows
+  its mean; in a label map the two colours most pixels have, never a blend;
+  in a cell with a label laid over an image, the groups of an image, each as
+  the colour of one of its pixels; the pixels of the crosshair are a group
+  of their own, so that a line one pixel wide is never lost to an edge of
+  the image), characters by
   brightness, Kitty's graphics protocol (the PNG of `png.rs`, transmitted in the
   escape codes, `t=d`, chunks of 4096 bytes, sized in cells), iTerm2's inline
   images, Sixel (an exact palette when the colours fit the registers, median
@@ -193,31 +274,59 @@ no TUI crate, no terminfo.
   its threads is held and printed afterwards), on SIGTERM/SIGHUP/SIGINT/SIGQUIT
   and around Ctrl-Z; bytes parsed into keys, mouse events and query answers,
   sequences cut between reads kept until complete.
-* `caps.rs` — the queries sent once: Kitty's (a 1 × 1 image, `a=q`), XTVERSION,
+* `caps.rs` — the queries sent once: Kitty's (a 1 × 1 image, `a=q`; not in
+  tmux, which never answers it and would take it for a title of its pane), XTVERSION,
   the cell size (`CSI 16 t`) and the text area (`CSI 14 t`), the Sixel colour
   registers, then DA1, which every terminal answers: its reply ends the wait
   after one round trip, over SSH too (at most 1 s, `NITTY_PROBE_MS`; answers
   later than that are dropped from the input, not left to the shell). Kitty
   when it answers OK; iTerm2 when its XTVERSION says so, or when `TERM_PROGRAM`
   or `LC_TERMINAL` name it outside tmux and screen (SSH forwards
-  `LC_TERMINAL`); Sixel when DA1 lists 4; half blocks otherwise. In tmux the
-  queries reach tmux, which never passes Kitty or iTerm2 images on unasked:
-  only its own Sixel, else half blocks. The Linux console and GNU screen get
+  `LC_TERMINAL`); Sixel when DA1 lists 4; otherwise text cells: octants when
+  `VTE_VERSION` is 8400 or more (VTE 0.84 draws them itself, whatever the
+  font; a terminal does not say whether it shows these characters, so they
+  are chosen only where known) outside tmux and screen, half blocks
+  elsewhere. In tmux the queries reach tmux, which answers for itself: it
+  never passes Kitty or iTerm2 images on unasked, and a tmux built with
+  Sixel lists it in DA1 whatever the terminal it is shown in, which may
+  show none. So no image protocol is chosen in tmux unless asked for: half
+  blocks (tmux draws the cells itself and inherits `VTE_VERSION` from the
+  terminal it was started in, which may not be the one it is shown in). The Linux console and GNU screen get
   DA1 only. Colours: 24-bit when `COLORTERM` or XTVERSION says so; otherwise
   16 for `TERM` `linux`, `vt*` and `ansi`, 256 for Apple's Terminal and GNU
   screen, 24-bit for the rest.
 * `glance.rs` — the quick look (`-p`, or any output that is not a terminal):
-  a summary line, the views in a row, `--info`, `--legend`; with an image
-  protocol, the rows are printed first and each picture drawn into them, so
-  that the output scrolls with the shell.
+  a summary line, the views in a row, `--info`, `--legend`, as blocks (a
+  grid of cells and the pictures an image protocol draws into them); with
+  an image protocol, the rows are printed first and each picture drawn into
+  them, so that the output scrolls with the shell.
+* `montage.rs` — `--montage VIEW`: that view of every file in rows of
+  tiles, a block for each row, printed as it is made; a file is opened,
+  drawn and dropped before the next one.
+* `raster.rs`, `font.rs` — `--png FILE`: the same blocks as pixels, for a
+  "terminal" of cells of 12 × 16 pixels whose pictures are drawn pixel for
+  pixel; the text with a font of 5 × 7 dots drawn for this program (no
+  font file, no dependency), at twice its size. The file is opened before
+  the sandbox (`main.rs`), which lets no file be made.
 * `app.rs` — the viewer: the image read on a helper thread (`view::Loading`,
   progress shown), keys read together handled before drawing, pictures
   computed again only when what they show changes, images sent again only then
   (each view's encoded sequence kept; with an image protocol the crosshair is
-  marked in the margins, so moving it within a slice resends no picture),
+  marked in the margins, half a cell against the image on each side, so
+  moving it within a slice resends no picture; `--crosshair image` draws it
+  in the pictures instead, which are then sent again at every move),
   frames inside synchronized updates (`CSI ?2026`), 4D volumes decompressed in
-  the background, a panel (metadata, labels counted once per volume, the time
-  course of a voxel).
+  the background, played with Space (a volume five times a second, the next
+  asked once the one asked is shown), a panel (metadata, labels counted once
+  per volume, the time course of a voxel). What it keeps of a file is a `Pane`; with `--compare`
+  the second file's pane is read on its own helper thread and swapped with
+  the active one when its view is clicked or chosen (V), or drawn. After
+  every key or click the other file follows: the same display mode, the
+  box of the signal and the zoom; its cursor at the same point of the world
+  (`Viewer::cursor_in`, in mm whatever each header's unit) or, beyond its
+  image, where it was and without a crosshair; and the second file's views
+  show the part of the world the first's show (`Viewer::fit_to`), so that
+  the two are side by side at one scale.
 * `main.rs` — options, the mode, and the library's sandbox: applied once the
   terminal is opened and asked, so that its descriptor keeps its ioctls
   (Landlock decides at open time).

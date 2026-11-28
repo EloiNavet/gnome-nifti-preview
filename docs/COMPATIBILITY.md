@@ -1,6 +1,6 @@
 # Compatibility
 
-Status as of version 0.2.1. "Tested" means a test was run on that
+Status as of version 0.3.0. "Tested" means a test was run on that
 configuration; the evidence column says which one. The automated GUI tests run
 the real, distribution-packaged GNOME Sushi under Xvfb (X11, no window manager)
 and talk to it over D-Bus exactly like Nautilus does; the real Nautilus 50 was
@@ -22,7 +22,10 @@ Wayland compositor.
 
 What the GUI test checks on each Sushi version: the preview window opens; three
 slices are drawn; one backend process runs; scrolling and clicking change the
-views; the orientation shortcut works; Space closes the window and the backend
+views; the orientation shortcut works; Ctrl + wheel and `+` zoom the views and
+`=` shows them whole again; Shift+M draws the maximum projections, `<` makes
+their slab thinner and Shift+M ends them; P plays the volumes of a 4D image and
+stops them; Space closes the window and the backend
 exits; segmentation, 4D, file name with spaces and LPS-stored files open; an
 invalid file shows Sushi's error page; a truncated file keeps its metadata with a
 message (a DICOM report or a surface overlay shows what it holds instead of an
@@ -75,14 +78,15 @@ What nitty draws with is chosen from the terminal's answers to a few queries
 
 | Terminal | Drawn with | Status | Evidence |
 |---|---|---|---|
-| VTE 0.84 (GNOME Terminal 3.58, Ptyxis 50) | half blocks, 24-bit colour | **Tested by hand** | nitty run in a real VTE widget under Xvfb by a script outside the test suite, keys sent, screen read back and its screenshot checked by eye. This VTE answers DA1 without Sixel, and draws nothing when Sixel is forced |
-| tmux 3.4 and 3.6 | half blocks (tmux answers the queries itself) | **Tested** | `tests/tmux.rs`: in CI with Ubuntu 24.04's tmux 3.4, required (`NITTY_REQUIRE_TMUX=1`; [CI run for 0.2.0](https://github.com/EloiNavet/gnome-nifti-preview/actions/runs/40670165665)), and by hand with tmux 3.6 in an Ubuntu 26.04 container |
-| A terminal answering like Kitty, like a Sixel terminal, or not at all | Kitty images, Sixel, half blocks | **Tested** (at the protocol level) | `tests/interactive.rs`: a pseudo-terminal plays the terminal |
+| VTE 0.84 (GNOME Terminal 3.58, Ptyxis 50) | octants, 24-bit colour (`VTE_VERSION` ≥ 8400) | **Tested by hand** | nitty run in a real VTE widget under Xvfb by a script outside the test suite, its screenshots checked by eye: an image, a segmentation, half blocks beside octants. VTE draws the octants itself, whatever the font. This VTE answers DA1 without Sixel, and draws nothing when Sixel is forced |
+| An older VTE | half blocks, 24-bit colour | Not tested | whether it draws octants is not known: `--protocol octants` to try |
+| tmux 3.4, 3.6 and 3.7b | half blocks. tmux answers the queries itself, for a terminal nitty cannot see: no Sixel unasked, even when tmux says it draws it (Ubuntu 26.10's tmux 3.7b does, in any terminal), and no octants unasked, even started from GNOME Terminal; `--protocol sixel` and `--protocol octants` when asked | **Tested** | `tests/tmux.rs`: in CI with Ubuntu 24.04's tmux 3.4, required (`NITTY_REQUIRE_TMUX=1`; [CI run for 0.2.0](https://github.com/EloiNavet/gnome-nifti-preview/actions/runs/40670165665)), and by hand with tmux 3.6 in an Ubuntu 26.04 container; octants asked for reach the screen of tmux 3.4 (Ubuntu 24.04 container) and 3.7b (Ubuntu 26.10 container), required with `NITTY_REQUIRE_TMUX_OCTANTS=1` (set in CI), and those of tmux 3.7b are drawn by VTE 0.84 around it (screenshot checked by eye) |
+| A terminal answering like Kitty, like a Sixel terminal, like VTE 0.84, or not at all | Kitty images, Sixel, octants, half blocks | **Tested** (at the protocol level) | `tests/interactive.rs`: a pseudo-terminal plays the terminal |
 | Kitty, Ghostty, WezTerm, iTerm2, Konsole, foot, xterm with Sixel | images (Kitty, iTerm2 or Sixel) | **Expected to work, not tested** in those terminals | the sequences follow each protocol's specification and are checked byte for byte; the Sixel output, decoded by hand with libsixel's `sixel2png`, gives back the slices; Kitty and iTerm2 carry the library's PNG |
 | GNU screen 4.09 | half blocks, 256 colours | Expected to work, not tested | screen gets DA1 only (it would show the other queries) |
 | Linux console | half blocks, 16 colours | Tested (output) | `tests/glance.rs` with `TERM=linux` |
 | Dumb terminal, a pipe, a file | characters by brightness; half blocks in 24-bit colour | Tested | `tests/glance.rs` |
-| Over SSH | as the terminal at the other end | Not tested over a real link | the queries take one round trip (DA1 last); images are sent in the escape codes (`t=d`), never as files the remote terminal could not read |
+| Over SSH | as the terminal at the other end; half blocks for GNOME Terminal and Ptyxis, whose `VTE_VERSION` SSH does not carry (`--protocol octants`, or `NITTY_PROTOCOL=octants` in the remote shell's profile) | Not tested over a real link | the queries take one round trip (DA1 last); images are sent in the escape codes (`t=d`), never as files the remote terminal could not read |
 
 | Platform | Status | Evidence |
 |---|---|---|
@@ -130,14 +134,27 @@ What nitty draws with is chosen from the terminal's answers to a few queries
   `NITTY_COLORS=256`.
 * nitty in tmux: Kitty and iTerm2 images only with `--protocol` and tmux's
   `set -g allow-passthrough on`, and they are not redrawn by tmux (switching
-  windows loses them until the next frame, Ctrl-L); Sixel needs tmux 3.4 or
-  later built with it. Kitty's Unicode placeholders are not used.
+  windows loses them until the next frame, Ctrl-L); Sixel only with
+  `--protocol sixel`, tmux 3.4 or later built with it, and a terminal that
+  shows Sixel. A tmux built with Sixel says so whatever the terminal it is
+  shown in, and in one without Sixel (GNOME Terminal, Ptyxis) the views stay
+  empty (seen with Ubuntu 26.10's tmux 3.7b in VTE 0.84, where nitty 0.2.1
+  chose Sixel by itself). Kitty's Unicode placeholders are not used.
 * nitty takes the mouse to place the cursor: most terminals select text with
   Shift held, or `--no-mouse` leaves the mouse to the terminal.
 * In nitty, moving the cursor changes a slice of another view, which is drawn
   again. On a 200 × 60 terminal (a 1 mm T1, a 512² CT): 25 to 60 kB per key in
-  half blocks; with images, that view alone, 250 to 370 kB (Kitty, iTerm2) or
-  400 to 790 kB (Sixel). Over a slow link, `--protocol blocks` sends least.
+  half blocks, about as much in octants (two colours per cell either way);
+  with images, that view alone, 250 to 370 kB (Kitty, iTerm2) or
+  400 to 790 kB (Sixel). Over a slow link, `--protocol blocks` or `octants`
+  send least. With an image protocol the crosshair is marked in the margins
+  of the views; `--crosshair image` draws it in the pictures, as in text
+  cells, and then every move of the cursor sends the three views again
+  (three times those sizes per key).
+* Octants show a cell's 8 pixels with two colours: finer shapes than half
+  blocks, and a contrast a little forced inside a cell. The values read at the
+  cursor are those of the file either way. A terminal or a font without
+  these characters of Unicode 16 shows boxes or blanks: `--protocol blocks`.
 * `nitty -p` in a terminal first asks it what it can show (up to 1 s when it
   does not answer): keys typed meanwhile are lost, since they cannot be given
   back to the shell. `--protocol blocks` (or `ascii`) with `--colors`, or

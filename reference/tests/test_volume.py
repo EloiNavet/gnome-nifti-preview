@@ -55,6 +55,54 @@ def test_qform_only_and_no_orientation(write, marker):
     assert none.plans("neurological")["axial"].left == "?"
 
 
+def test_qform_and_sform_that_do_not_agree(tmp_path, marker):
+    data, affine = marker
+    shown = "The sform is shown; software that reads the qform first"
+
+    def said(qform, sform, codes=(1, 1), name="two.nii"):
+        img = nib.Nifti1Image(data.astype(np.int16), sform)
+        img.set_qform(qform, code=codes[0])
+        img.set_sform(sform, code=codes[1])
+        path = str(tmp_path / name)
+        nib.save(img, path)
+        vol = NiftiVolume(path)
+        assert vol.affine_source == "sform"
+        np.testing.assert_allclose(vol.affine, sform, atol=1e-4)
+        return [w for w in vol.header_info()["warnings"] if "qform" in w]
+
+    moved = affine.copy()
+    moved[:3, 3] += [3.0, 4.0, 0.0]
+    flipped = np.diag([-1.0, 1.0, 1.0, 1.0]) @ affine
+    assert said(affine, affine) == []
+    assert said(flipped, affine) == [
+        f"The qform and the sform of this file disagree on its orientation (qform LAS, sform RAS). {shown} swaps left and right."
+    ]
+    assert said(flipped, affine, codes=(1, 4)) == said(flipped, affine)
+    assert said(synthetic.rotate_affine(affine, 90.0), affine)[0].endswith("shows another orientation.")
+    assert said(moved, affine, codes=(2, 2)) == [
+        f"The qform and the sform of this file are for the same space (aligned) but differ: their origins by 5.0 mm. "
+        f"{shown} places the image differently."
+    ]
+    assert said(synthetic.rotate_affine(affine, 10.0), affine)[0].count("their axes by 10.0°") == 1
+    # Two spaces may differ; a rounding difference is nothing.
+    assert said(moved, affine, codes=(1, 4)) == []
+    assert said(synthetic.rotate_affine(affine, 1.2), affine) == []
+    # A quaternion longer than 1: the qform cannot be read, the sform is shown.
+    said(affine, affine, name="invalid.nii")
+    with open(tmp_path / "invalid.nii", "r+b") as fh:
+        fh.seek(256)
+        fh.write(np.array([0.9, 0.9, 0.9], "<f4").tobytes())
+    vol = NiftiVolume(str(tmp_path / "invalid.nii"))
+    assert vol.affine_source == "sform" and vol.orientation_known
+    invalid = [f"The qform of this file is not valid. {shown} may refuse the file or misplace the image."]
+    assert vol.header_info()["warnings"] == invalid
+    # A quaternion that is not a number.
+    with open(tmp_path / "invalid.nii", "r+b") as fh:
+        fh.seek(256)
+        fh.write(np.array([np.nan, 0.0, 0.0], "<f4").tobytes())
+    assert NiftiVolume(str(tmp_path / "invalid.nii")).header_info()["warnings"] == invalid
+
+
 def test_4d_volumes_and_time_course(write):
     base, affine = synthetic.marker_phantom((20, 24, 18))
     vol4 = np.stack([base + 1000 * t for t in range(5)], axis=-1)

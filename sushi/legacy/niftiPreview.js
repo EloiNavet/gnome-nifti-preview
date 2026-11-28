@@ -54,7 +54,7 @@ function loadShared() {
         imports.searchPath.push(SHARED_DIR);
     try {
         return [imports.niftiPreview.backendClient, imports.niftiPreview.viewState, imports.niftiPreview.settings,
-            imports.niftiPreview.spectrumPlot, imports.niftiPreview.timecoursePlot];
+            imports.niftiPreview.spectrumPlot, imports.niftiPreview.timecoursePlot, imports.niftiPreview.histogramPlot];
     } catch (e) {
         throw new Error(`GNOME NIfTI Preview is not fully installed (${e.message}); run install.sh again.`);
     }
@@ -117,6 +117,15 @@ function defineSliceView() {
             'window-start': {},
             'window-drag': {param_types: [GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
             'window-reset': {},
+            // Ctrl + wheel: steps of zoom, the image point under the pointer
+            // and how far it is from the middle of the view (in pixels of
+            // the image not zoomed).
+            'zoom': {param_types: [GObject.TYPE_INT, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
+            // Middle button, or Ctrl and the first: drag (in image pixels) moves what a zoomed view shows.
+            'pan-start': {},
+            'pan': {param_types: [GObject.TYPE_DOUBLE, GObject.TYPE_DOUBLE]},
+            // Double click: the whole image again.
+            'zoom-reset': {},
         },
     }, class NiftiSliceView extends Gtk.Overlay {
         _init(view) {
@@ -132,6 +141,9 @@ function defineSliceView() {
             this._readout = '';
             this._pointer = null;
             this._dragFrom = null; // right-button press point
+            this._panAt = null; //    where a drag that moves the zoomed view started
+            this._zoom = null; //     [factor, col, row]: enlarged, around that image point
+            this._zoomFactor = 1;
             this._interpolation = 'auto';
             this._crossColour = [0.38, 0.68, 1.0];
 
@@ -196,8 +208,36 @@ function defineSliceView() {
         }
 
         setIndex(index) {
-            if (this._plan)
-                this._title.set_label(`${this._plan.title}  ${index} / ${this._plan.n_slices - 1}`);
+            this._index = index;
+            if (!this._plan)
+                return;
+            const zoom = this._zoomFactor > 1 ? `  ×${Number(this._zoomFactor.toPrecision(2))}` : '';
+            // (A projection of the whole image is of no slice.)
+            const where = this._projection === 'MIP' ? 'MIP' : `${index} / ${this._plan.n_slices - 1}${this._projection ? ` · ${this._projection}` : ''}`;
+            this._title.set_label(`${this._plan.title}  ${where}${zoom}`);
+        }
+
+        /** What the view shows: '' its slices, or a projection ("MIP", "MIP 20 mm"). */
+        setProjection(text) {
+            this._projection = text;
+            if (this._index !== undefined)
+                this.setIndex(this._index);
+        }
+
+        /** Enlarged `factor` times around image point (col, row), which the title says; 1: the whole image. */
+        setZoom(factor, col, row) {
+            this._zoomFactor = factor;
+            this._zoom = factor > 1 ? [factor, col, row] : null;
+            if (this._index !== undefined)
+                this.setIndex(this._index);
+            this._area.queue_draw();
+        }
+
+        /** The image point (fractions of pixels) in the middle of the view. */
+        shownCenter() {
+            const w = this._area.get_allocated_width(), h = this._area.get_allocated_height();
+            const g = this._plan ? this._geometry(w, h) : null;
+            return g ? [(w / 2 - g[0]) / g[2], (h / 2 - g[1]) / g[3]] : null;
         }
 
         /** Accessible name and description (screen readers). */
@@ -280,7 +320,8 @@ function defineSliceView() {
         }
 
         _geometry(w, h) {
-            return sliceGeometry(this._plan, w, h);
+            const base = sliceGeometry(this._plan, w, h);
+            return base && this._zoom ? imports.niftiPreview.viewState.zoomGeometry(base, this._plan, w, h, ...this._zoom) : base;
         }
 
         _draw(widget, cr) {
@@ -353,6 +394,16 @@ function defineSliceView() {
                     this._scrollAccum -= steps;
                 }
             }
+            if (steps && (mods & Gdk.ModifierType.CONTROL_MASK)) {
+                // Ctrl + wheel: zoom, around the pointer.
+                const w = this._area.get_allocated_width(), h = this._area.get_allocated_height();
+                const g = this._plan ? this._geometry(w, h) : null;
+                const base = g ? sliceGeometry(this._plan, w, h) : null;
+                const [, x, y] = event.get_coords();
+                if (base)
+                    this.emit('zoom', steps, (x - g[0]) / g[2], (y - g[1]) / g[3], (x - w / 2) / base[2], (y - h / 2) / base[3]);
+                return true;
+            }
             if (steps)
                 this.emit(shift ? 'scroll-volume' : 'scroll-slice', steps);
             return true;
@@ -382,6 +433,14 @@ function defineSliceView() {
                 this.emit('window-drag', x - this._dragFrom[0], y - this._dragFrom[1]);
                 return true;
             }
+            // A drag that moves what the zoomed view shows, while its button is held.
+            if (this._panAt && (state & (Gdk.ModifierType.BUTTON1_MASK | Gdk.ModifierType.BUTTON2_MASK))) {
+                const g = this._plan ? this._geometry(this._area.get_allocated_width(), this._area.get_allocated_height()) : null;
+                if (g)
+                    this.emit('pan', (x - this._panAt[0]) / g[2], (y - this._panAt[1]) / g[3]);
+                return true;
+            }
+            this._panAt = null;
             return this._onButton(event);
         }
 
@@ -397,6 +456,16 @@ function defineSliceView() {
             if (button === 3 && type === Gdk.EventType.BUTTON_PRESS) {
                 this._dragFrom = event.get_coords().slice(1);
                 this.emit('window-start');
+                return true;
+            }
+            if (button === 1 && type === Gdk.EventType.DOUBLE_BUTTON_PRESS) {
+                this.emit('zoom-reset');
+                return true;
+            }
+            // Middle button, or Ctrl and the first: what the zoomed view shows moves, not the cursor.
+            if (type === Gdk.EventType.BUTTON_PRESS && (button === 2 || (button === 1 && (state & Gdk.ModifierType.CONTROL_MASK)))) {
+                this._panAt = event.get_coords().slice(1);
+                this.emit('pan-start');
                 return true;
             }
             const pressed = event.get_event_type() === Gdk.EventType.BUTTON_PRESS ? button === 1
@@ -490,6 +559,18 @@ function defineRenderer(Renderer, SliceView) {
                 // Wheel up = next volume, like the slider moving right.
                 v.connect('scroll-volume', (w, steps) => this._state?.stepVolume(steps));
                 v.connect('pick', (w, col, row) => this._pick(view, col, row));
+                // Zoom (Ctrl + wheel, around the pointer) and what a zoomed
+                // view shows (middle button or Ctrl + drag); a double click
+                // undoes both.
+                v.connect('zoom', (w, steps, col, row, offCol, offRow) => this._state?.zoomBy(view, steps, col, row, offCol, offRow));
+                v.connect('pan-start', () => {
+                    this._panFrom = v.shownCenter();
+                });
+                v.connect('pan', (w, dcol, drow) => {
+                    if (this._panFrom)
+                        this._state?.panTo(view, this._panFrom[0] - dcol, this._panFrom[1] - drow);
+                });
+                v.connect('zoom-reset', () => this._state?.resetZoom());
                 v.connect('hover', (w, col, row) => {
                     if (this._settings?.hover)
                         this._state?.hover(view, col < 0 ? null : col, row);
@@ -522,7 +603,7 @@ function defineRenderer(Renderer, SliceView) {
             this._side = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 0, hexpand: true, vexpand: true});
             this._side.pack_start(this._meta, true, true, 0);
             grid.attach(this._side, 1, 1, 1, 1);
-            this._volumeScale = this._volumeLabel = this._timecourse = this._timecourseArea = null;
+            this._volumeScale = this._volumeLabel = this._timecourse = this._timecourseArea = this._playButton = null;
             this._seriesRow = this._seriesCombo = null;
             this._loadButton = null;
             this._singleView = null;
@@ -535,12 +616,13 @@ function defineRenderer(Renderer, SliceView) {
             const path = this._file.get_path();
             if (!path)
                 throw new Error(`This ${this._file.get_uri_scheme()}:// location has no local path: install gvfs-fuse (GNOME's bridge that gives remote files a path, often the gvfs-fuse package), or mount the server with sshfs or NFS.`);
-            const [Client, State, Settings, Plot, Timecourse] = loadShared();
+            const [Client, State, Settings, Plot, Timecourse, Histogram] = loadShared();
             this._settings = Settings.load();
             this._State = State;
             this._Settings = Settings;
             this._Plot = Plot;
             this._Timecourse = Timecourse;
+            this._Histogram = Histogram;
             try {
                 this._client = new Client.BackendClient({env: Settings.backendEnv(this._settings)});
             } catch (e) {
@@ -580,6 +662,9 @@ function defineRenderer(Renderer, SliceView) {
                 onStats: s => this._onStats(s),
                 onSlice: (view, reply, s) => this._onSlice(view, reply, s),
                 onCursor: s => this._onCursor(s),
+                onZoom: s => this._onZoom(s),
+                onProjection: s => this._onProjection(s),
+                onPlaying: s => this._onPlaying(s),
                 onReading: s => this._onReading(s),
                 onSpectrum: s => this._onSpectrum(s),
                 onVolume: s => this._onVolume(s),
@@ -967,6 +1052,13 @@ function defineRenderer(Renderer, SliceView) {
                     this._state?.setVolume(scale.get_value());
             });
             this._volumeLabel = label('', ['np-volume-text'], {xalign: 1, width_chars: 18});
+            // Play the volumes one after the other (P).
+            this._playButton = Gtk.Button.new_from_icon_name('media-playback-start-symbolic', Gtk.IconSize.BUTTON);
+            this._playButton.set_relief(Gtk.ReliefStyle.NONE);
+            this._playButton.set_can_focus(false);
+            this._playButton.set_tooltip_text('Play the volumes (P)');
+            this._playButton.connect('clicked', () => this._togglePlay());
+            row.pack_start(this._playButton, false, false, 0);
             row.pack_start(this._volumeScale, true, true, 0);
             row.pack_start(this._volumeLabel, false, false, 0);
             box.pack_start(row, false, false, 0);
@@ -1058,8 +1150,11 @@ function defineRenderer(Renderer, SliceView) {
                     state.requestSeries();
                 }
             }
-            for (const [view, w] of Object.entries(this._views))
+            for (const [view, w] of Object.entries(this._views)) {
                 w.setPlan(state.plan(view), state.sliceIndex(view));
+                w.setZoom(state.zoomFactor, ...state.zoomPoint(view));
+                w.setProjection(this._State.projectionText(state));
+            }
             this._onCursor(state);
             if (state.stats || this._error)
                 this._fillMetadata(state);
@@ -1108,6 +1203,44 @@ function defineRenderer(Renderer, SliceView) {
                 w.setCrosshair(this._crossVisible ? state.crosshair(view) : null);
             }
             this._describeViews(state);
+        }
+
+        /** Play the volumes of a 4D image, or stop. */
+        _togglePlay() {
+            const s = this._state;
+            if (s?.browsable())
+                s.play(!s.playing);
+        }
+
+        _onPlaying(state) {
+            const icon = state.playing ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
+            if (this._playButton) {
+                this._playButton.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON));
+                this._playButton.set_tooltip_text(state.playing ? 'Stop (P)' : 'Play the volumes (P)');
+            }
+            this._debug(`playing ${state.playing ? 'on' : 'off'}`);
+        }
+
+        /** The views show a maximum projection, or their slices again. */
+        _onProjection(state) {
+            const text = this._State.projectionText(state);
+            for (const w of Object.values(this._views ?? {}))
+                w.setProjection(text);
+            this._updateButtons();
+            this._debug(`projection ${text || 'off'}`);
+        }
+
+        _toggleProjection() {
+            this._state?.toggleProjection();
+        }
+
+        /** The three views are zoomed together, each around its part of one point. */
+        _onZoom(state) {
+            if (!state.plans)
+                return;
+            for (const [view, w] of Object.entries(this._views ?? {}))
+                w.setZoom(state.zoomFactor, ...state.zoomPoint(view));
+            this._debug(`zoom ×${state.zoomFactor.toFixed(2)}`);
         }
 
         _onReading(state) {
@@ -1164,9 +1297,36 @@ function defineRenderer(Renderer, SliceView) {
             this._metaBox.pack_start(title, false, false, 0);
             for (const w of (this._error ? [this._error] : []).concat(h.warnings, state.stats?.notes ?? []))
                 this._metaBox.pack_start(label(w, ['np-warning'], {xalign: 0, wrap: true}), false, false, 0);
-            // Four sections, two by two: Geometry | Data, File | Affine.
+            // Sections two by two: Geometry | Data, File | Affine, then the
+            // acquisition a BIDS dataset tells (a patient, when shown, before the affine).
             const sections = State.metadataSections(state, {pending}).filter(sec => sec.text === undefined || this._settings.affine);
             this._metaBox.pack_start(this._sectionsGrid(sections), false, false, 0);
+            // The histogram of the grey levels, the window as a band.
+            const hist = State.histogramOf(state);
+            if (hist) {
+                if (!this._histogramShown) {
+                    this._histogramShown = true;
+                    this._debug('histogram shown');
+                }
+                this._metaBox.pack_start(label('HISTOGRAM', ['np-section'], {xalign: 0}), false, false, 0);
+                const plot = new this._Histogram.HistogramPlot(hist.histogram, hist.window);
+                const area = new Gtk.DrawingArea({hexpand: true, height_request: 64});
+                area.get_style_context().add_class('np-view');
+                try {
+                    area.get_accessible()?.set_name('Histogram');
+                } catch (e) {}
+                area.connect('draw', (w, cr) => {
+                    try {
+                        plot.draw(cr, w.get_allocated_width(), w.get_allocated_height(), t => w.create_pango_layout(t));
+                    } catch (e) {
+                        logError(e, 'nifti-preview: histogram');
+                    } finally {
+                        cr.$dispose();
+                    }
+                    return false;
+                });
+                this._metaBox.pack_start(area, false, false, 0);
+            }
             // Segmentations: every label with its colour, name and volume.
             const rows = State.labelRows(state);
             if (rows.length && (this._settings.panelRows ?? ['label-list']).includes('label-list')) {
@@ -1204,6 +1364,7 @@ function defineRenderer(Renderer, SliceView) {
             make('mode', 'Neurological', 'Display convention (O)', () => this._cycleMode());
             make('colormap', 'Labels', 'Colours / grayscale (L)', () => this._toggleColormap());
             make('range', 'Full width', 'Shift range shown (Z)', () => this._toggleRange());
+            make('projection', 'Slices', 'Slices / maximum intensity projection (Shift+M; < > a thinner, thicker slab)', () => this._toggleProjection());
             const center = Gtk.Button.new_from_icon_name('find-location-symbolic', Gtk.IconSize.MENU);
             this._buttons.center = center;
             center.set_relief(Gtk.ReliefStyle.NONE);
@@ -1258,6 +1419,10 @@ function defineRenderer(Renderer, SliceView) {
                 this._buttons.range.set_visible(!!this._plot?.hasRange());
                 this._buttons.range.set_label(this._plot?.rangeLabel() ?? '');
             }
+            if (this._buttons.projection) {
+                this._buttons.projection.set_visible(!!s?.plans && !mrs && s?.effectiveColormap !== 'rgb');
+                this._buttons.projection.set_label(this._State?.projectionText(s) || 'Slices');
+            }
             // A single-voxel spectrum has no views to orient or recenter.
             this._buttons.mode?.set_visible(!mrs?.single_voxel);
             this._buttons.center?.set_visible(!mrs?.single_voxel);
@@ -1308,6 +1473,18 @@ function defineRenderer(Renderer, SliceView) {
                     [Gdk.KEY_Page_Up, Gdk.KEY_Page_Down, Gdk.KEY_Home, Gdk.KEY_End].includes(keyval))
                     return false;
                 const browsable = !!this._state?.browsable();
+                // Shift+M: the maximum projection; < > its slab (m is left alone).
+                if (keyval === Gdk.KEY_M) {
+                    this._toggleProjection();
+                    return true;
+                }
+                if (keyval === Gdk.KEY_less || keyval === Gdk.KEY_greater)
+                    return !!this._state?.stepSlab(keyval === Gdk.KEY_less ? 1 : -1);
+                // P: play the volumes of a 4D image (Space closes the preview).
+                if ((keyval === Gdk.KEY_p || keyval === Gdk.KEY_P) && browsable) {
+                    this._togglePlay();
+                    return true;
+                }
                 switch (lowerKey(keyval)) {
                 case Gdk.KEY_Page_Up:
                     this._state?.scroll(this._hovered, 1);
@@ -1334,6 +1511,18 @@ function defineRenderer(Renderer, SliceView) {
                     return true;
                 case Gdk.KEY_v:
                     return this._cycleView();
+                // Zoom in and out; the whole image again.
+                case Gdk.KEY_plus:
+                case Gdk.KEY_KP_Add:
+                    this._state?.zoomBy(this._hovered, 1);
+                    return true;
+                case Gdk.KEY_minus:
+                case Gdk.KEY_KP_Subtract:
+                    this._state?.zoomBy(this._hovered, -1);
+                    return true;
+                case Gdk.KEY_equal:
+                    this._state?.resetZoom();
+                    return true;
                 // 4D: previous / next volume, first / last.
                 case Gdk.KEY_comma:
                 case Gdk.KEY_period:

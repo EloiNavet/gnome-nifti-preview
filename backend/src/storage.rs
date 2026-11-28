@@ -39,9 +39,32 @@ const FUSE_MAGIC: i64 = 0x6573_5546;
 
 /// FUSE file systems that reach remote storage (by their `fuse.` subtype).
 const NETWORK_FUSE: &[&str] = &[
-    "sshfs", "gvfsd-fuse", "rclone", "s3fs", "goofys", "gcsfuse", "davfs", "curlftpfs", "smbnetfs", "glusterfs",
-    "ceph-fuse", "juicefs", "mountpoint-s3", "blobfuse", "blobfuse2", "onedriver", "google-drive-ocamlfuse",
-    "httpdirfs", "nfs", "seaweedfs", "lizardfs", "moosefs", "mfs", "beegfs", "cvmfs", "xrootdfs",
+    "sshfs",
+    "gvfsd-fuse",
+    "rclone",
+    "s3fs",
+    "goofys",
+    "gcsfuse",
+    "davfs",
+    "curlftpfs",
+    "smbnetfs",
+    "glusterfs",
+    "ceph-fuse",
+    "juicefs",
+    "mountpoint-s3",
+    "blobfuse",
+    "blobfuse2",
+    "onedriver",
+    "google-drive-ocamlfuse",
+    "httpdirfs",
+    "nfs",
+    "seaweedfs",
+    "lizardfs",
+    "moosefs",
+    "mfs",
+    "beegfs",
+    "cvmfs",
+    "xrootdfs",
 ];
 
 /// Kernel types that are remote (as mountinfo names them).
@@ -51,8 +74,25 @@ fn network_type(fstype: &str) -> bool {
         (true, sub) => NETWORK_FUSE.contains(&sub),
         (false, k) => matches!(
             k,
-            "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "afs" | "coda" | "ncpfs" | "lustre" | "gpfs"
-                | "gfs2" | "ocfs2" | "glusterfs" | "davfs" | "sshfs" | "orangefs" | "beegfs"
+            "nfs"
+                | "nfs4"
+                | "cifs"
+                | "smb3"
+                | "smbfs"
+                | "9p"
+                | "ceph"
+                | "afs"
+                | "coda"
+                | "ncpfs"
+                | "lustre"
+                | "gpfs"
+                | "gfs2"
+                | "ocfs2"
+                | "glusterfs"
+                | "davfs"
+                | "sshfs"
+                | "orangefs"
+                | "beegfs"
         ),
     }
 }

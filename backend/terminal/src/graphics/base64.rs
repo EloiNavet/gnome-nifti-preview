@@ -19,7 +19,8 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 mod tests {
     #[test]
     fn rfc4648_vectors() {
-        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+        {
             assert_eq!(super::encode(i.as_bytes()), o.as_bytes());
         }
         assert_eq!(super::encode(&[0xff, 0xfe, 0x00]), b"//4A");

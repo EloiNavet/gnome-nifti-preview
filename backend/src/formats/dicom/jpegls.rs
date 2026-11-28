@@ -15,7 +15,8 @@ pub struct Decoded {
     pub samples: Vec<u16>,
 }
 
-const MAX_PIXELS: usize = 1 << 28;
+/// Largest image decoded (pixels; 4 Mpixels in the fuzzing build, as JPEG).
+const MAX_PIXELS: usize = if cfg!(fuzzing) { 1 << 22 } else { 1 << 28 };
 
 fn corrupt(what: impl std::fmt::Display) -> PreviewError {
     PreviewError::new("corrupt_data", format!("JPEG-LS data could not be decoded: {what}."))
@@ -414,9 +415,8 @@ impl Decoder<'_> {
         while x < width {
             let i = x + 1;
             let (ra, rb, rc, rd) = (cur[i - 1], prev[i], prev[i - 1], prev[i + 1]);
-            let qs: [i32; 3] = std::array::from_fn(|c| {
-                (self.t.quantize(rd[c] - rb[c]) * 9 + self.t.quantize(rb[c] - rc[c])) * 9 + self.t.quantize(rc[c] - ra[c])
-            });
+            let qs: [i32; 3] =
+                std::array::from_fn(|c| (self.t.quantize(rd[c] - rb[c]) * 9 + self.t.quantize(rb[c] - rc[c])) * 9 + self.t.quantize(rc[c] - ra[c]));
             if qs.iter().any(|&q| q != 0) {
                 let mut v = [0; 3];
                 for c in 0..3 {
@@ -474,6 +474,12 @@ struct Frame {
 }
 
 pub fn decode(data: &[u8]) -> Result<Decoded> {
+    decode_sized(data, None)
+}
+
+/// As [`decode`], refusing from its frame header a frame that is not
+/// `size` (columns, rows) pixels.
+pub fn decode_sized(data: &[u8], size: Option<(usize, usize)>) -> Result<Decoded> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(corrupt("no start of image"));
     }
@@ -519,6 +525,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
                 if !(2..=16).contains(&precision) || width == 0 || height == 0 || !(1..=4).contains(&nc) || seg.len() < 6 + 3 * nc {
                     return Err(corrupt("bad frame header"));
                 }
+                super::frame_size(size, width, height)?;
                 if width * height * nc > MAX_PIXELS {
                     bail!("too_large", "JPEG-LS image too large ({width} × {height})");
                 }
@@ -633,6 +640,14 @@ fn scan(data: &[u8], t: &Traits, f: &Frame, comps: &[usize], ilv: u8, out: &mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frame_of_another_size_is_refused_from_its_header() {
+        let data = include_bytes!("testdata/gray8.jls");
+        assert!(super::decode_sized(data, Some((8, 8))).is_ok());
+        let e = super::decode_sized(data, Some((9, 8))).err().unwrap();
+        assert!(e.code == "corrupt_data" && e.message.contains("8 × 8, the header says 9 × 8"), "{e}");
+    }
+
     #[test]
     fn a_huge_run_interruption_error_fails_cleanly() {
         // Found by fuzzing: an error value that overflowed the reconstruction.

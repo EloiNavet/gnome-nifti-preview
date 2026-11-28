@@ -68,6 +68,7 @@ How the parts fit: [ARCHITECTURE.md](ARCHITECTURE.md). Backend protocol:
 cd backend
 cargo test --workspace && cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all && cargo fmt --manifest-path fuzz/Cargo.toml   # rustfmt.toml; CI checks both
 cargo deny --workspace check                       # cargo install --locked cargo-deny
 python3 fuzz/make_seeds.py /tmp/corpus             # cargo install --locked cargo-fuzz
 cargo +nightly fuzz run open_load_render /tmp/corpus -- -max_total_time=600

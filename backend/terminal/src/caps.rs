@@ -1,12 +1,14 @@
 //! What the terminal can show, from its environment and from its answers
-//! to a few queries: an image protocol (Kitty, Sixel, iTerm2) or text cells,
+//! to a few queries: an image protocol (Kitty, Sixel, iTerm2) or text cells
+//! (octants where the terminal is known to draw them, else half blocks),
 //! how many colours, and the size of a cell in pixels.
 //!
 //! The queries are sent together, DA1 (primary device attributes) last:
 //! every terminal answers it, so its reply ends the wait after one round
 //! trip, even over a slow SSH link. Inside tmux the queries reach tmux, which
-//! answers for itself: Sixel only when tmux draws it, never Kitty, so the
-//! image protocols that tmux would not pass on are left alone unless asked.
+//! answers for itself, whatever the terminal it is shown in: never Kitty,
+//! and Sixel whenever it was built to draw it, even in a terminal that shows
+//! none. No image protocol is chosen there unless asked.
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,8 @@ pub enum Graphics {
     Kitty,
     Sixel,
     Iterm2,
+    /// Octants: 2 × 4 blocks per cell in two colours (Unicode 16).
+    Octants,
     /// Half blocks `▄` with two colours per cell.
     Blocks,
     /// Characters by brightness, no colour (dumb terminals, logs).
@@ -26,13 +30,15 @@ pub enum Graphics {
 }
 
 impl Graphics {
-    pub const NAMES: [&'static str; 5] = ["kitty", "sixel", "iterm2", "blocks", "ascii"];
+    /// In the order of the variants.
+    pub const NAMES: [&'static str; 6] = ["kitty", "sixel", "iterm2", "octants", "blocks", "ascii"];
 
     pub fn from_name(s: &str) -> Option<Graphics> {
         match s {
             "kitty" => Some(Graphics::Kitty),
             "sixel" => Some(Graphics::Sixel),
             "iterm2" => Some(Graphics::Iterm2),
+            "octants" => Some(Graphics::Octants),
             "blocks" => Some(Graphics::Blocks),
             "ascii" => Some(Graphics::Ascii),
             _ => None,
@@ -61,6 +67,9 @@ pub struct Env {
     pub tmux: bool,
     /// Inside GNU screen ($STY).
     pub screen: bool,
+    /// The version of VTE, the terminal widget of GNOME Terminal and Ptyxis
+    /// ($VTE_VERSION: 8400 for 0.84.0).
+    pub vte: Option<u32>,
 }
 
 impl Env {
@@ -74,6 +83,7 @@ impl Env {
             kitty_window: std::env::var_os("KITTY_WINDOW_ID").is_some(),
             tmux: std::env::var_os("TMUX").is_some(),
             screen: std::env::var_os("STY").is_some(),
+            vte: var("VTE_VERSION").parse().ok(),
         }
     }
 
@@ -84,6 +94,11 @@ impl Env {
     /// GNU screen (and not tmux, which also uses TERM=screen*).
     pub fn in_screen(&self) -> bool {
         !self.tmux && (self.screen || self.term.starts_with("screen"))
+    }
+
+    /// Inside tmux, here ($TMUX) or at the far end of an SSH link (its TERM).
+    pub fn in_tmux(&self) -> bool {
+        self.tmux || self.term.starts_with("tmux")
     }
 
     /// The Linux console and other terminals that would print unknown
@@ -127,8 +142,12 @@ pub fn queries(env: &Env) -> Vec<u8> {
     }
     let mut q = Vec::new();
     if !env.plain() {
-        // A 1×1 image transmitted directly, only queried (`a=q`): nothing is shown.
-        q.extend_from_slice(format!("\x1b_Gi={KITTY_QUERY_ID},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\").as_bytes());
+        // A 1×1 image transmitted directly, only queried (`a=q`): nothing is
+        // shown. Not asked in tmux, which never answers it and takes the
+        // sequence (an APC) for a title of its pane.
+        if !env.in_tmux() {
+            q.extend_from_slice(format!("\x1b_Gi={KITTY_QUERY_ID},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\").as_bytes());
+        }
         q.extend_from_slice(b"\x1b[>0q"); // XTVERSION
         q.extend_from_slice(b"\x1b[16t"); // cell size in pixels
         q.extend_from_slice(b"\x1b[14t"); // text area in pixels
@@ -223,6 +242,11 @@ impl Caps {
     }
 }
 
+/// The oldest VTE seen drawing octants itself, whatever the font (0.84).
+/// A terminal does not tell whether it shows these characters of Unicode 16,
+/// and one that does not shows boxes: octants are chosen only where known.
+pub const VTE_WITH_OCTANTS: u32 = 8400;
+
 /// A usual cell size when the terminal does not tell.
 pub const DEFAULT_CELL_PX: (u32, u32) = (8, 16);
 
@@ -248,8 +272,13 @@ pub fn decide(env: &Env, r: &Replies, graphics: Option<Graphics>, depth: Option<
         Graphics::Kitty
     } else if iterm2 && !env.tmux {
         Graphics::Iterm2
-    } else if sixel {
+    } else if sixel && !env.in_tmux() {
+        // (A tmux built with Sixel says so in any terminal: in one without
+        // Sixel the views would stay empty.)
         Graphics::Sixel
+    } else if env.vte.is_some_and(|v| v >= VTE_WITH_OCTANTS) && !multiplexed && !env.in_screen() {
+        // (A multiplexer draws the cells itself, on a terminal unknown here.)
+        Graphics::Octants
     } else {
         Graphics::Blocks
     });
@@ -298,6 +327,30 @@ mod tests {
         assert_eq!((dumb.graphics, dumb.depth), (Graphics::Ascii, Depth::Mono));
         // Forced.
         assert_eq!(decide(&e, &kitty, Some(Graphics::Blocks), None, None).graphics, Graphics::Blocks);
+        assert_eq!(decide(&e, &replies(&[62, 22]), Some(Graphics::Octants), None, None).graphics, Graphics::Octants);
+    }
+
+    #[test]
+    fn octants_where_the_terminal_is_known_to_draw_them() {
+        let vte = |v: u32| Env { vte: Some(v), colorterm: "truecolor".into(), ..env("xterm-256color") };
+        let chosen = |e: &Env, r: &Replies| decide(e, r, None, None, None).graphics;
+        assert_eq!(chosen(&vte(8400), &replies(&[65, 1, 9])), Graphics::Octants);
+        assert_eq!(chosen(&vte(8603), &Replies::default()), Graphics::Octants);
+        // An older VTE, or another terminal: half blocks.
+        assert_eq!(chosen(&vte(7600), &replies(&[65, 1, 9])), Graphics::Blocks);
+        assert_eq!(chosen(&env("xterm-256color"), &replies(&[65, 1, 9])), Graphics::Blocks);
+        // An image protocol comes first.
+        assert_eq!(chosen(&vte(8400), &replies(&[65, 4, 9])), Graphics::Sixel);
+        // tmux and screen draw the cells themselves ($VTE_VERSION is inherited).
+        assert_eq!(chosen(&Env { tmux: true, term: "tmux-256color".into(), ..vte(8400) }, &replies(&[62])), Graphics::Blocks);
+        assert_eq!(chosen(&Env { term: "screen-256color".into(), ..vte(8400) }, &replies(&[62])), Graphics::Blocks);
+        assert_eq!(chosen(&Env { screen: true, ..vte(8400) }, &Replies::default()), Graphics::Blocks);
+        assert_eq!(decide(&vte(8400), &Replies::default(), Some(Graphics::Blocks), None, None).graphics, Graphics::Blocks);
+        // The names, in the order of the variants.
+        for (k, name) in Graphics::NAMES.iter().enumerate() {
+            let g = Graphics::from_name(name).unwrap();
+            assert_eq!((g as usize, g.name(), g.is_image()), (k, *name, k < 3));
+        }
     }
 
     #[test]
@@ -307,8 +360,12 @@ mod tests {
         let r = Replies { kitty: Some(true), version: Some("tmux 3.4".into()), ..replies(&[62, 22]) };
         let c = decide(&e, &r, None, None, None);
         assert_eq!((c.graphics, c.depth, c.tmux), (Graphics::Blocks, Depth::TrueColor, true));
-        // tmux built with Sixel says so in its own DA1.
-        assert_eq!(decide(&e, &replies(&[62, 4, 22]), None, None, None).graphics, Graphics::Sixel);
+        // tmux built with Sixel says so in its own DA1, in a terminal that
+        // shows none too: text cells unless Sixel is asked for.
+        assert_eq!(decide(&e, &replies(&[62, 4, 22]), None, None, None).graphics, Graphics::Blocks);
+        assert_eq!(decide(&e, &replies(&[62, 4, 22]), Some(Graphics::Sixel), None, None).graphics, Graphics::Sixel);
+        let ssh = Env { term: "tmux-256color".into(), ..Env::default() };
+        assert_eq!(decide(&ssh, &replies(&[62, 4, 22]), None, None, None).graphics, Graphics::Blocks);
         let e2 = Env { term_program: "iTerm.app".into(), ..e.clone() };
         assert_eq!(decide(&e2, &replies(&[62]), None, None, None).graphics, Graphics::Blocks);
         // A tmux reached over SSH (no $TMUX here), iTerm2 at the far end.
@@ -345,5 +402,9 @@ mod tests {
         assert_eq!(queries(&Env { screen: true, ..env("screen") }), b"\x1b[c");
         let q = String::from_utf8(queries(&env("xterm-256color"))).unwrap();
         assert!(q.starts_with("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") && q.ends_with("\x1b[c"), "{q:?}");
+        // tmux would take Kitty's query for a title of its pane: the others only.
+        for tmux in [Env { tmux: true, ..env("screen-256color") }, env("tmux-256color")] {
+            assert_eq!(queries(&tmux), b"\x1b[>0q\x1b[16t\x1b[14t\x1b[?1;1;0S\x1b[c", "{tmux:?}");
+        }
     }
 }

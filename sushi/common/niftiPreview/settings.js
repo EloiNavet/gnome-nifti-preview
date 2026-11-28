@@ -77,6 +77,10 @@ var SCHEMA = Object.freeze([
         title: 'Rows', subtitle: 'Rows of the metadata panel, in this order'},
     {group: 'panel', key: 'affine', field: 'affine', type: 'bool', default: true,
         title: 'Affine', subtitle: 'The 3 × 4 affine section of the metadata panel'},
+    {group: 'panel', key: 'histogram', field: 'histogram', type: 'bool', default: true,
+        title: 'Histogram', subtitle: 'The values of the image, and the window of its grey levels'},
+    {group: 'panel', key: 'acquisition', field: 'acquisition', type: 'bool', default: true,
+        title: 'Acquisition', subtitle: 'What the JSON sidecars of a BIDS dataset tell of an image: scanner, TR, TE…'},
     {group: 'thumbnails', key: 'enabled', field: 'thumbnails', type: 'bool', default: true,
         title: 'Thumbnails in Files', subtitle: 'A slice of each image as its icon'},
     {group: 'thumbnails', key: 'view', field: 'thumbnailView', type: 'choice', default: 'axial',
@@ -276,7 +280,7 @@ function loadOptions(settings) {
 function stateOptions(settings) {
     return {labelVolume: settings.labelVolume, hoverCoordinates: settings.hoverCoordinates,
         timecourse: settings.timecourse ?? true, panelRows: settings.panelRows, startVolume: settings.startVolume,
-        showPatient: settings.showPatient, confirmBytes: settings.confirmAboveMb * 1024 * 1024};
+        showPatient: settings.showPatient, showAcquisition: settings.acquisition ?? true, showHistogram: settings.histogram ?? true, confirmBytes: settings.confirmAboveMb * 1024 * 1024};
 }
 
 /** Options of the backend's `open` request for these settings. */

@@ -124,10 +124,8 @@ fn serve_closes_inherited_descriptors() {
     let mut child = cmd.spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let fds: Vec<String> = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
+    let fds: Vec<String> =
+        std::fs::read_dir(format!("/proc/{}/fd", child.id())).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     assert!(!fds.contains(&"9".to_string()), "inherited socket still open: {fds:?}");
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
@@ -149,10 +147,7 @@ fn images_at_the_limit_load_under_the_memory_cap() {
     files.push(("4d.nii.gz", gz(&n4.file(&vec![2u8; 1024 * 1024 * 500]))));
     let f64n = Nifti::new(&[512, 512, 120], 64);
     files.push(("f64.nii", f64n.file(&vec![0u8; 512 * 512 * 120 * 8])));
-    let (mut child, hello) = spawn_serve(&[
-        ("NIFTI_PREVIEW_MAX_BYTES", &max.to_string()),
-        ("NIFTI_PREVIEW_CACHE_BYTES", "67108864"),
-    ]);
+    let (mut child, hello) = spawn_serve(&[("NIFTI_PREVIEW_MAX_BYTES", &max.to_string()), ("NIFTI_PREVIEW_CACHE_BYTES", "67108864")]);
     assert!(hello["sandbox"]["data_limit"].as_u64().is_some());
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap());

@@ -42,7 +42,8 @@ pub fn parse(text: &str) -> Result<Table> {
         if fields.len() < 5 {
             continue;
         }
-        let (Ok(label), Ok(r), Ok(g), Ok(b)) = (fields[0].parse::<i128>(), fields[2].parse::<u8>(), fields[3].parse::<u8>(), fields[4].parse::<u8>()) else {
+        let (Ok(label), Ok(r), Ok(g), Ok(b)) = (fields[0].parse::<i128>(), fields[2].parse::<u8>(), fields[3].parse::<u8>(), fields[4].parse::<u8>())
+        else {
             continue;
         };
         if table.len() >= MAX_ENTRIES {

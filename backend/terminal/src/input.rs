@@ -64,7 +64,12 @@ pub enum Reply {
 pub enum Event {
     Key(Key, Mods),
     /// Cell (column, row) from 0.
-    Mouse { kind: MouseKind, x: usize, y: usize, mods: Mods },
+    Mouse {
+        kind: MouseKind,
+        x: usize,
+        y: usize,
+        mods: Mods,
+    },
     Reply(Reply),
 }
 
@@ -351,16 +356,30 @@ mod tests {
 
     #[test]
     fn keys() {
-        assert_eq!(feed(b"q\x1b[A\x1bOB\x1b[5~\x1b[6~\x1b[H\x1b[4~\t\r\x7f"), vec![
-            k(Key::Char('q')), k(Key::Up), k(Key::Down), k(Key::PageUp), k(Key::PageDown), k(Key::Home), k(Key::End),
-            k(Key::Tab), k(Key::Enter), k(Key::Backspace),
-        ]);
+        assert_eq!(
+            feed(b"q\x1b[A\x1bOB\x1b[5~\x1b[6~\x1b[H\x1b[4~\t\r\x7f"),
+            vec![
+                k(Key::Char('q')),
+                k(Key::Up),
+                k(Key::Down),
+                k(Key::PageUp),
+                k(Key::PageDown),
+                k(Key::Home),
+                k(Key::End),
+                k(Key::Tab),
+                k(Key::Enter),
+                k(Key::Backspace),
+            ]
+        );
         let shift = Mods { shift: true, ..Mods::default() };
         assert_eq!(feed(b"\x1b[1;2C\x1b[5;5~"), vec![Event::Key(Key::Right, shift), Event::Key(Key::PageUp, Mods { ctrl: true, ..Mods::default() })]);
-        assert_eq!(feed(b"\x03\x1a"), vec![
-            Event::Key(Key::Char('c'), Mods { ctrl: true, ..Mods::default() }),
-            Event::Key(Key::Char('z'), Mods { ctrl: true, ..Mods::default() }),
-        ]);
+        assert_eq!(
+            feed(b"\x03\x1a"),
+            vec![
+                Event::Key(Key::Char('c'), Mods { ctrl: true, ..Mods::default() }),
+                Event::Key(Key::Char('z'), Mods { ctrl: true, ..Mods::default() }),
+            ]
+        );
         assert_eq!(feed("é山".as_bytes()), vec![k(Key::Char('é')), k(Key::Char('山'))]);
         assert_eq!(feed(b"\x1bx"), vec![Event::Key(Key::Char('x'), Mods { alt: true, ..Mods::default() })]);
         assert_eq!(feed(b"\x1b[Z\x1b[15~\x1bOP"), vec![k(Key::BackTab), k(Key::F(5)), k(Key::F(1))]);
@@ -383,24 +402,30 @@ mod tests {
 
     #[test]
     fn mouse() {
-        assert_eq!(feed(b"\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<64;3;4M\x1b[<65;3;4M\x1b[<32;11;5M\x1b[<4;1;1M"), vec![
-            Event::Mouse { kind: MouseKind::Press(0), x: 9, y: 4, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::Release, x: 9, y: 4, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::WheelUp, x: 2, y: 3, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::WheelDown, x: 2, y: 3, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::Drag(0), x: 10, y: 4, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::Press(0), x: 0, y: 0, mods: Mods { shift: true, ..Mods::default() } },
-        ]);
+        assert_eq!(
+            feed(b"\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<64;3;4M\x1b[<65;3;4M\x1b[<32;11;5M\x1b[<4;1;1M"),
+            vec![
+                Event::Mouse { kind: MouseKind::Press(0), x: 9, y: 4, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::Release, x: 9, y: 4, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::WheelUp, x: 2, y: 3, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::WheelDown, x: 2, y: 3, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::Drag(0), x: 10, y: 4, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::Press(0), x: 0, y: 0, mods: Mods { shift: true, ..Mods::default() } },
+            ]
+        );
     }
 
     #[test]
     fn x10_mouse_and_other_buttons() {
         // A terminal without the SGR mode: CSI M, then 32 + button, column, row.
-        assert_eq!(feed(b"\x1b[M\x20\x2a\x25\x1b[M\x23\x2a\x25q"), vec![
-            Event::Mouse { kind: MouseKind::Press(0), x: 9, y: 4, mods: Mods::default() },
-            Event::Mouse { kind: MouseKind::Release, x: 9, y: 4, mods: Mods::default() },
-            k(Key::Char('q')),
-        ]);
+        assert_eq!(
+            feed(b"\x1b[M\x20\x2a\x25\x1b[M\x23\x2a\x25q"),
+            vec![
+                Event::Mouse { kind: MouseKind::Press(0), x: 9, y: 4, mods: Mods::default() },
+                Event::Mouse { kind: MouseKind::Release, x: 9, y: 4, mods: Mods::default() },
+                k(Key::Char('q')),
+            ]
+        );
         let mut p = Parser::new();
         assert!(p.feed(b"\x1b[M\x60").is_empty(), "a report cut between reads waits");
         assert_eq!(p.feed(b"\x21\x21"), vec![Event::Mouse { kind: MouseKind::WheelUp, x: 0, y: 0, mods: Mods::default() }]);
@@ -413,7 +438,10 @@ mod tests {
         let r = |r| Event::Reply(r);
         assert_eq!(feed(b"\x1b[?62;4;22c"), vec![r(Reply::Attributes(vec![62, 4, 22]))]);
         assert_eq!(feed(b"\x1bP>|kitty(0.39.1)\x1b\\"), vec![r(Reply::Version("kitty(0.39.1)".into()))]);
-        assert_eq!(feed(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=31;ENOTSUPPORTED:x\x1b\\"), vec![r(Reply::Kitty { id: 31, ok: true }), r(Reply::Kitty { id: 31, ok: false })]);
+        assert_eq!(
+            feed(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=31;ENOTSUPPORTED:x\x1b\\"),
+            vec![r(Reply::Kitty { id: 31, ok: true }), r(Reply::Kitty { id: 31, ok: false })]
+        );
         assert_eq!(feed(b"\x1b[6;18;9t"), vec![r(Reply::CellSize(9, 18))]);
         assert_eq!(feed(b"\x1b[4;720;1280t"), vec![r(Reply::WindowPx(1280, 720))]);
         assert_eq!(feed(b"\x1b[?1;0;1024S"), vec![r(Reply::Graphics(1, 0, 1024))]);

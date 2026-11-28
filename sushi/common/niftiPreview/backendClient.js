@@ -395,12 +395,14 @@ var BackendClient = class BackendClient {
         return this.request('set_display', params);
     }
 
-    slice(view, index, colormap) {
-        return this.request('slice', colormap ? {view, index, colormap} : {view, index});
+    /** `extra`: a maximum projection ({projection: 'max', slab}). */
+    slice(view, index, colormap, extra = {}) {
+        return this.request('slice', {view, index, ...(colormap ? {colormap} : {}), ...extra});
     }
 
-    value(ijk) {
-        return this.request('value', {ijk});
+    /** `extra`: in a maximum projection ({projection: 'max', view, slab}). */
+    value(ijk, extra = {}) {
+        return this.request('value', {ijk, ...extra});
     }
 
     /**

@@ -139,10 +139,7 @@ impl Mrs {
     /// Metadata only needs the count, before the data-size limit is checked:
     /// never materialize a list sized from unchecked higher dimensions here.
     fn combined_count(&self) -> usize {
-        self.dims
-            .iter()
-            .filter(|(tag, _)| AVERAGED_TAGS.contains(&tag.as_str()))
-            .fold(1usize, |count, (_, size)| count.saturating_mul(*size))
+        self.dims.iter().filter(|(tag, _)| AVERAGED_TAGS.contains(&tag.as_str())).fold(1usize, |count, (_, size)| count.saturating_mul(*size))
     }
 
     /// Dimensions the spectrum does not average (edit conditions, ISIS steps,
